@@ -15,7 +15,7 @@
   <ItemGroup>
     <PackageReference Include="Joveler.Compression.XZ" Version="5.0.2" />
     <PackageReference Include="LZMA-SDK" Version="22.1.1" />
-    <PackageReference Include="MailKit" Version="4.12.0" />
+    <PackageReference Include="MailKit" Version="4.16.0" />
     <PackageReference Include="SharpZipLib" Version="1.4.2" />
     <PackageReference Include="Serilog" Version="4.2.0" />
     <PackageReference Include="Serilog.Sinks.Console" Version="6.0.0" />

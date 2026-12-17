@@ -54,6 +54,11 @@ public class CompressionTests : IDisposable
                 XZInit.GlobalInit();
             }
         }
+        catch (InvalidOperationException ex) when (ex.Message.Contains("already initialized"))
+        {
+            // Another test class (or TarXzCompressor's static constructor) initialized the
+            // library first. xUnit runs test classes in parallel, so this is expected.
+        }
         catch (Exception)
         {
             // Re-throw to see the error in tests - the exception message will contain diagnostic info
