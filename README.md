@@ -1,7 +1,7 @@
 # gmail-thread-extractor
 
 ![CI](https://github.com/williamjshipman/gmail-thread-extractor/actions/workflows/ci.yml/badge.svg?branch=main)
-![Coverage](https://raw.githubusercontent.com/williamjshipman/gmail-thread-extractor/gh-pages/coverage/badge_linecoverage.svg)
+[![Line coverage](https://williamjshipman.github.io/gmail-thread-extractor/badge_linecoverage.svg)](https://williamjshipman.github.io/gmail-thread-extractor/)
 
 A tool for extracting and saving an entire thread of messages from GMail
 
@@ -95,7 +95,9 @@ All tests are hermetic (no live network connections or filesystem writes outside
 
 ## Continuous Integration
 
-Automated builds run on GitHub Actions for every push and pull request targeting `main`. The pipeline restores dependencies, builds the solution in Release mode, runs the full test suite with code coverage collection, and publishes detailed coverage reports and SVG badges to the `gh-pages` branch.
+GitHub Actions builds the solution in Release mode and runs the test suite on pushes to `main` and pull requests targeting `main`. Test results and coverage reports are available as workflow artifacts. Only successful runs on `main` deploy the [coverage report](https://williamjshipman.github.io/gmail-thread-extractor/) and its badges to GitHub Pages.
+
+To enable publishing, select **GitHub Actions** as the source under **Settings → Pages → Build and deployment**. To refresh the report without a new commit, run the **CI** workflow manually on `main`.
 
 ## Configuration File
 
