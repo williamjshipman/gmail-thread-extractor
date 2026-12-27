@@ -406,9 +406,12 @@ Joveler.Compression.XZ.Precompiled.Exclude
 *.tar.gz
 *.tar.xz
 *.tar.lzma
+*.tar.bz2
+.gmail-thread-extractor-*.partial
 
 # Private configuration files
 config.json
+gmail-extractor.json
 
 # Ignore AI tools files
 .serena/

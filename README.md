@@ -3,190 +3,161 @@
 ![CI](https://github.com/williamjshipman/gmail-thread-extractor/actions/workflows/ci.yml/badge.svg?branch=main)
 [![Line coverage](https://williamjshipman.github.io/gmail-thread-extractor/badge_linecoverage.svg)](https://williamjshipman.github.io/gmail-thread-extractor/)
 
-A tool for extracting and saving an entire thread of messages from GMail
+Export Gmail conversations to a compressed TAR archive. Each thread gets its own folder, with one `.eml` file per message. The extractor opens **All Mail** read-only over IMAP and never deletes messages.
 
-## Description
+A Gmail search query selects the messages that identify the threads. An optional label narrows that search using AND. For each matching thread, the extractor then downloads all its messages available in All Mail, including replies that do not match the initial filter.
 
-This robust command line tool downloads complete email threads that match search terms and/or labels from your GMail account. It uses IMAP protocols with comprehensive error handling and retry logic to reliably extract messages. The messages are saved as .eml files in compressed archives (tar.lzma, tar.gz, or tar.xz) with secure file permissions. Each thread is organized in separate folders within the archive.
+## Before you start
 
-**Key Features:**
-- **Secure file handling**: Platform-specific file permissions (Windows ACLs, Unix 600)
-- **Reliable**: Exponential backoff retry logic for network failures
-- **Memory-efficient**: Streaming support for large emails
-- **Cross-platform**: Works on Windows, macOS, and Linux
-- **Configurable**: JSON configuration with validation
-- **Well-tested**: 126 unit and integration tests
+- Install a .NET SDK that can build `net9.0` and the .NET 9 runtime. A newer major runtime alone does not satisfy the [default .NET runtime selection rules](https://learn.microsoft.com/en-us/dotnet/core/versions/selection).
+- Use a Gmail account with IMAP access and a [Google app password](https://myaccount.google.com/apppasswords). The examples prompt for your email address and app password if the configuration does not supply them.
+- Choose an existing, private output directory. Allow space for the new archive alongside any existing copy. LZMA and XZ also need space for an uncompressed TAR in the system temporary directory.
 
-I created this tool to help archive important email threads that were taking up space in GMail, allowing for safe local storage and deletion from the online account.
+## Build and run
 
-## Prerequisites
+### Windows (PowerShell)
 
-- .NET 9.0 SDK or later for building the project.
-- .NET 9.0 Runtime or later for running the project.
-- A GMail account with app passwords enabled. This app relies on IMAP to access your GMail account. You can enable app passwords by following the instructions [here](https://myaccount.google.com/apppasswords). **Make sure to save the app password somewhere secure, you cannot retrieve it again from GMail.**
+```powershell
+git clone https://github.com/williamjshipman/gmail-thread-extractor.git
+Set-Location .\gmail-thread-extractor
+dotnet build --configuration Release
+dotnet run --project .\src\GMailThreadExtractor --configuration Release -- --help
+```
 
-## Building the project
-
-1. Clone the repository:
+### Linux, Unix and macOS (Bash or Zsh)
 
 ```bash
 git clone https://github.com/williamjshipman/gmail-thread-extractor.git
-cd gmail-thread-extractor
+cd ./gmail-thread-extractor
+dotnet build --configuration Release
+dotnet run --project ./src/GMailThreadExtractor --configuration Release -- --help
 ```
 
-2. .NET Build
+Run the remaining commands from the repository root. Change the search query to suit your mailbox. These examples write `threads.tar.gz` and prompt for missing credentials. Avoid putting an app password in your shell history.
+
+**Windows (PowerShell)**
+
+```powershell
+dotnet run --project .\src\GMailThreadExtractor --configuration Release -- --search "from:sender@example.com" --output "$PWD\threads.tar.gz" --compression gzip
+```
+
+**Linux, Unix and macOS (Bash or Zsh)**
 
 ```bash
-dotnet build
+dotnet run --project ./src/GMailThreadExtractor --configuration Release -- --search "from:sender@example.com" --output "$PWD/threads.tar.gz" --compression gzip
 ```
 
-## Running the code
+## Archive completion and errors
 
-1. Open a terminal and navigate to the project directory.
+**A failed message stops the export.** After any applicable retries, a failure to fetch, prepare or write a message logs an error and returns a nonzero exit code. The error identifies the operation, the thread title and ID, the message subject and IMAP UID, and the underlying cause. The first nonblank subject in the thread supplies its title. When metadata is missing, the error reports the identifiers available.
 
-```bash
-cd gmail-thread-extractor
+For example, a failed download might report the following.
+
+```text
+Failed while fetching message "Re: ticket change" (UID 28) in thread "Travel plans" (ID 678): Message no longer available
 ```
 
-2. Run the project with the following command:
+The extractor writes a temporary file in the output directory and moves it into place only after the archive closes successfully. A successful run replaces an existing archive at the same path. A failed message leaves any earlier archive unchanged. An empty search result can produce an empty archive.
 
-```bash
-dotnet run --project .\src\GMailThreadExtractor\ --email <email> --password <app password> --search "<search terms>" --output <output file> --compression <lzma|xz|gzip|bzip2> --timeout <minutes> --max-message-size <MB>
-```
+The extractor restricts the temporary files to the current user using Windows ACLs or Unix mode `0600`. The completed archive is moved from that restricted file. Compression does not encrypt your email.
 
-Replace `<email>` with your GMail email address, `<app password>` with the app password you generated, `<search terms>` with the search terms you want to use to find the thread, and `<output file>` with the path to the file where you want to save the threads that were found.
+**Before deleting anything from Gmail**, check the exit code, open the archive and verify it contains the messages you expected. An older file may still be present after a failed run.
 
-**Arguments:**
-- `--email` and `--password` are optional (you will be prompted if not provided)
-- `--search` and `--output` are required
-- `--compression` is optional (defaults to "lzma", case-insensitive) - choose "lzma" for .tar.lzma, "xz" for .tar.xz, "gzip" for .tar.gz, or "bzip2" for .tar.bz2
-- `--config` is optional - specify a JSON configuration file path
-- `--label` is optional - filter by Gmail label
-- `--timeout` is optional (defaults to 5 minutes, range: 1-60 minutes) - IMAP operation timeout
-- `--max-message-size` is optional (defaults to 10 MB, range: 1-1000 MB) - streaming threshold for large messages
+## Options
 
-## Testing
+Provide both a search query and an output path, either on the command line or in the configuration file.
 
-The project includes comprehensive unit and integration tests covering all major functionality:
+| Option | JSON key | Behaviour |
+|---|---|---|
+| `--search` | `search` | Required Gmail query, up to 1,000 characters. |
+| `--output` | `output` | Required archive path. The extractor adjusts the suffix for the selected format. |
+| `--label` | `label` | Optional additional filter on the initial search. |
+| `--email` | `email` | Gmail address. Prompts interactively if omitted. |
+| `--password` | `password` | Google app password. Prompts without echoing if omitted. |
+| `--compression` | `compression` | Case-insensitive. Choose `lzma` (default, `.tar.lzma`), `xz` (`.tar.xz`), `gzip` (`.tar.gz`) or `bzip2` (`.tar.bz2`). |
+| `--timeout` | `timeoutMinutes` | IMAP timeout in minutes, 1–60. Defaults to 5. |
+| `--max-message-size` | `maxMessageSizeMB` | Serialization threshold in MB, 1–1,000. Defaults to 10. |
+| `--config` | — | Path to a JSON configuration file. |
 
-```bash
-# Run all tests (126 tests)
-dotnet test
+With redirected input, supply both credentials in advance. The extractor retrieves each message before applying the size threshold. Larger messages stream into the TAR during serialization. The threshold does not limit the size of messages downloaded or total memory usage.
 
-# Run specific test project
-dotnet test test/GMailThreadExtractor.Tests/
-dotnet test test/ArchivalSupport.Tests/
+## Configuration
 
-# Run with verbose output
-dotnet test --verbosity normal
-```
-
-**Test Coverage:**
-- **131 total tests** with 100% pass rate
-- Configuration validation and error handling
-- Retry logic with exponential backoff
-- Cross-platform secure file operations
-- Compression algorithms (LZMA, XZ with native library detection, Gzip, BZip2)
-- Memory management and streaming
-- Error categorization and recovery strategies
-- Integration workflows with mock data
-
-All tests are hermetic (no live network connections or filesystem writes outside temp locations).
-
-## Continuous Integration
-
-GitHub Actions builds the solution in Release mode and runs the test suite on pushes to `main` and pull requests targeting `main`. Test results and coverage reports are available as workflow artifacts. Only successful runs on `main` deploy the [coverage report](https://williamjshipman.github.io/gmail-thread-extractor/) and its badges to GitHub Pages.
-
-To enable publishing, select **GitHub Actions** as the source under **Settings → Pages → Build and deployment**. To refresh the report without a new commit, run the **CI** workflow manually on `main`.
-
-## Configuration File
-
-You can use a JSON configuration file to provide default values for command-line arguments. Command-line arguments will override config file values.
-
-**Create a config file (e.g., `config.json`):**
+Save the following as `config.json` in the repository root to use interactive credential prompts. The [example configuration](config.example.json) also shows the optional credential fields. If you store a password in JSON, restrict access to that file and keep it out of version control.
 
 ```json
 {
-  "email": "your-email@gmail.com",
-  "password": "your-app-password",
-  "search": "from:important-sender@example.com",
+  "search": "from:sender@example.com",
   "label": "Important",
-  "output": "extracted-emails",
-  "compression": "lzma",
+  "output": "important-threads.tar.xz",
+  "compression": "xz",
   "timeoutMinutes": 5,
   "maxMessageSizeMB": 10
 }
 ```
 
-**Use the config file:**
+**Windows (PowerShell)**
 
-```bash
-dotnet run --project .\src\GMailThreadExtractor\ --config config.json
+```powershell
+dotnet run --project .\src\GMailThreadExtractor --configuration Release -- --config "$PWD\config.json"
 ```
 
-**Default config file locations** (checked automatically if no `--config` specified):
-1. `config.json` (current directory)
-2. `gmail-extractor.json` (current directory)
-3. `.gmail-extractor.json` (user home directory)
+**Linux, Unix and macOS (Bash or Zsh)**
 
-## Features
+```bash
+dotnet run --project ./src/GMailThreadExtractor --configuration Release -- --config "$PWD/config.json"
+```
 
-:white_check_mark: Download all email threads that match search terms and/or labels from your GMail account\
-:white_check_mark: Save messages as .eml files in compressed archives (tar.lzma, tar.xz, tar.gz, or tar.bz2)\
-:white_check_mark: Multiple compression options: LZMA (64MB dictionary), XZ (LZMA2 Level 9 true format), Gzip (level 9), or BZip2 (maximum compression)\
-:white_check_mark: Each thread organized in separate folders within the archive\
-:white_check_mark: JSON configuration file support with validation and comments support\
-:white_check_mark: Command-line options take precedence over configuration files\
-:white_check_mark: Sanitized archive names remain portable across operating systems\
-:white_check_mark: **Secure file handling**: Platform-specific permissions (Windows ACLs, Unix 600)\
-:white_check_mark: **Reliability**: Exponential backoff retry logic for network failures\
-:white_check_mark: **Memory efficiency**: Streaming support for large emails (configurable threshold)\
-:white_check_mark: **Cross-platform**: Works on Windows, macOS, and Linux\
-:white_check_mark: **Comprehensive testing**: 126 unit and integration tests\
-:white_check_mark: **Error handling**: Structured error categorization and recovery strategies
+Without `--config`, the extractor uses the first existing file in this order.
 
-## Roadmap
+1. `config.json` in the current working directory
+2. `gmail-extractor.json` in the current working directory
+3. `.gmail-extractor.json` in the user's home directory
 
-The following features and modifications are planned for the future:
+JSON comments and trailing commas are accepted. The file must pass validation before command-line values can override it. Relative output paths resolve from the process working directory.
 
-- [x] Add support for tar.gz compression format
-- [x] Clean up the code, splitting it into smaller classes
-- [x] Add comprehensive unit and integration tests (126 tests)
-- [x] Add secure file handling with platform-specific permissions
-- [x] Add retry logic with exponential backoff for reliability
-- [x] Add streaming support for memory-efficient large message handling
-- [x] Add structured error handling and categorization
-- [x] Add support for true XZ format with LZMA2 algorithm and platform-specific native library detection
-- [ ] Get proper .7z support working (currently using 7zip SDK for tar.lzma)
-- [ ] Add support for OAuth2 authentication (low priority due to configuration complexity)
-- [x] CI/CD pipeline using GitHub Actions
+## Testing
 
-## License
+The xUnit tests use mock IMAP responses and temporary files. They cover message failures, archive contents, compression, configuration, retries and file permissions. No Gmail account is needed.
 
-This project is licensed under the MIT License. See the [LICENSE](LICENSE) file for details.
+**Windows (PowerShell)**
+
+```powershell
+dotnet test .\gmail-thread-extractor.sln --configuration Release
+dotnet test .\test\ArchivalSupport.Tests --configuration Release
+dotnet test .\test\GMailThreadExtractor.Tests --configuration Release
+```
+
+**Linux, Unix and macOS (Bash or Zsh)**
+
+```bash
+dotnet test ./gmail-thread-extractor.sln --configuration Release
+dotnet test ./test/ArchivalSupport.Tests --configuration Release
+dotnet test ./test/GMailThreadExtractor.Tests --configuration Release
+```
+
+## Continuous integration
+
+GitHub Actions builds in Release mode and runs the tests for pushes to `main` and pull requests targeting `main`. Test results and coverage reports are available as workflow artifacts. Only successful builds and tests on `main` trigger deployment of the [coverage report](https://williamjshipman.github.io/gmail-thread-extractor/) and its badges to GitHub Pages.
+
+To enable publishing, select **GitHub Actions** under **Settings → Pages → Build and deployment**. To refresh the report without a new commit, run the **CI** workflow manually on `main`.
 
 ## Project structure
 
-The project is organized into `src/` and `test/` folders with a clean separation of concerns:
+- `src/GMailThreadExtractor` handles the CLI, configuration, retries and Gmail IMAP operations.
+- `src/ArchivalSupport` writes messages, generates portable names and compresses archives.
+- `src/Shared` provides logging, error handling and file permission helpers.
+- `test/` contains the corresponding xUnit test projects.
 
-**Source Projects:**
-- `src/GMailThreadExtractor`: Main executable with CLI, configuration, retry logic, and IMAP operations
-- `src/ArchivalSupport`: Compression (LZMA, XZ, Gzip, BZip2), archival, and message processing utilities
-- `src/Shared`: Common infrastructure (logging, error handling, secure file operations)
+## Roadmap
 
-**Test Projects:**
-- `test/GMailThreadExtractor.Tests`: Comprehensive tests for main application components (99 tests)
-- `test/ArchivalSupport.Tests`: Tests for compression and archival functionality with XZ native library detection (32 tests)
-
-**Key Components:**
-- Configuration loading and validation with JSON support
-- Platform-specific secure file operations (Windows ACLs, Unix permissions)
-- Retry logic with exponential backoff for network reliability
-- Memory-efficient streaming for large email messages
-- True XZ format compression with LZMA2 algorithm and cross-platform native library detection
-- Structured error handling with categorization
-- Safe filename generation for cross-platform compatibility
+- [ ] Add support for the `.7z` archive format.
+- [ ] Add OAuth2 authentication.
 
 ## Contributing
 
-Contributions are welcome, please fork the repository and create a pull request. Please log issues for bugs, suggestions, feature requests, etc. However, given my limited time to work on side projects, I make no guarantees that I will respond to issues in a timely manner.
+Please open an issue for bugs, suggestions or feature requests. Contributions via pull requests are welcome. Response times may vary as this is a side project.
+
+## License
+
+This project is licensed under the [MIT License](LICENSE).

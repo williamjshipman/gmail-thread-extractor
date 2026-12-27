@@ -2,8 +2,8 @@ using System;
 using System.CommandLine;
 using System.CommandLine.Invocation;
 using System.Text;
+using MailKit.Net.Imap;
 using Shared;
-using Serilog;
 
 namespace GMailThreadExtractor
 {
@@ -17,7 +17,9 @@ namespace GMailThreadExtractor
         /// </summary>
         /// <param name="args">Command-line arguments provided by the user.</param>
         /// <returns>The process exit code produced by System.CommandLine.</returns>
-        static async Task<int> Main(string[] args)
+        static Task<int> Main(string[] args) => RunAsync(args, () => new ImapClient());
+
+        internal static async Task<int> RunAsync(string[] args, Func<IImapClient> createClient)
         {
             // Initialize logging early
             LoggingConfiguration.Initialize();
@@ -188,8 +190,20 @@ namespace GMailThreadExtractor
                 }
 
                 var timeout = finalConfig.TimeoutMinutes.HasValue ? TimeSpan.FromMinutes(finalConfig.TimeoutMinutes.Value) : (TimeSpan?)null;
-                var extractor = new GMailThreadExtractor(finalConfig.Email, finalConfig.Password, "imap.gmail.com", 993, timeout);
-                await extractor.ExtractThreadsAsync(finalConfig.Output, finalConfig.Search, finalConfig.Label ?? string.Empty, finalConfig.Compression ?? "lzma", finalConfig.MaxMessageSizeMB);
+                var extractor = new GMailThreadExtractor(finalConfig.Email, finalConfig.Password, "imap.gmail.com", 993, timeout)
+                {
+                    CreateClient = createClient
+                };
+                try
+                {
+                    await extractor.ExtractThreadsAsync(finalConfig.Output, finalConfig.Search, finalConfig.Label ?? string.Empty,
+                        finalConfig.Compression ?? "lzma", finalConfig.MaxMessageSizeMB);
+                }
+                catch (Exception ex)
+                {
+                    Console.Error.WriteLine($"Extraction failed. No new archive was published. {ex.Message}");
+                    context.ExitCode = 1;
+                }
             });
 
             try
@@ -261,7 +275,7 @@ namespace GMailThreadExtractor
         /// Reads user input without echoing characters to the console.
         /// </summary>
         /// <returns>The string entered by the user.</returns>
-        private static string ReadHiddenInput()
+        private static string? ReadHiddenInput()
         {
             var builder = new StringBuilder();
 

@@ -1,8 +1,4 @@
-﻿using System.Text;
-using ICSharpCode.SharpZipLib.Tar;
-using SevenZip;
-using MailKit;
-using Shared;
+﻿using SevenZip;
 
 namespace ArchivalSupport;
 
@@ -11,7 +7,7 @@ namespace ArchivalSupport;
 /// Inherits from <see cref="BaseCompressor"/> and uses SevenZip LZMA encoder to
 /// compress tar-archived email threads for efficient storage.
 /// </summary>
-public class LZMACompressor : ICompressor
+public class LZMACompressor : BaseCompressor
 {
     /// <summary>
     /// The LZMA algorithm identifier.
@@ -36,7 +32,7 @@ public class LZMACompressor : ICompressor
     /// <summary>
     /// The LZMA encoder instance.
     /// </summary>
-    private SevenZip.Compression.LZMA.Encoder encoder;
+    private readonly SevenZip.Compression.LZMA.Encoder encoder;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="LZMACompressor"/> class and sets up encoder properties.
@@ -59,151 +55,17 @@ public class LZMACompressor : ICompressor
             ]);
     }
 
-    /// <summary>
-    /// Compresses the provided email threads using a memory-efficient streaming approach.
-    /// Uses a temporary file for intermediate tar data but with minimal memory usage during I/O.
-    /// </summary>
-    /// <param name="outputPath">The output file path for the compressed archive.</param>
-    /// <param name="threads">A dictionary mapping thread IDs to lists of <see cref="MessageBlob"/> objects.</param>
-    /// <returns>A task representing the asynchronous compression operation.</returns>
-    public async Task Compress(string outputPath, Dictionary<ulong, List<MessageBlob>> threads)
-    {
-        var (tempFileStream, tempTarFilePath) = SecureIOUtilities.CreateSecureTempFile("lzma_temp", ".tar");
-
-        try
+    protected override Task CompressAsync(Stream output, Func<Stream, Task> writeTar) =>
+        WithTemporaryTarAsync(writeTar, input =>
         {
-            // Step 1: Create tar file with streaming I/O (low memory usage)
-            using (tempFileStream)
+            encoder.WriteCoderProperties(output);
+            // The LZMA header stores the uncompressed length in little-endian order.
+            using (var header = new BinaryWriter(output, System.Text.Encoding.UTF8, leaveOpen: true))
             {
-                using (var tarStream = new TarOutputStream(tempFileStream, Encoding.UTF8))
-                {
-                    await BaseCompressor.WriteThreadsToTar(outputPath, tarStream, threads);
-                }
+                header.Write(input.Length);
             }
 
-            // Step 2: Get file size for LZMA header
-            var tempFileInfo = new FileInfo(tempTarFilePath);
-            long uncompressedSize = tempFileInfo.Length;
-
-            // Step 3: Compress with streaming I/O (low memory usage)
-            using (var outputStream = new FileStream(outputPath, FileMode.Create, FileAccess.Write, FileShare.None, bufferSize: 8192))
-            {
-                // Write LZMA properties
-                encoder.WriteCoderProperties(outputStream);
-
-                // Write uncompressed size (8 bytes)
-                for (int i = 0; i < 8; i++)
-                    outputStream.WriteByte((byte)(uncompressedSize >> (8 * i)));
-
-                // Compress the tar file with streaming
-                using (var inputStream = new FileStream(tempTarFilePath, FileMode.Open, FileAccess.Read, FileShare.Read, bufferSize: 8192))
-                {
-                    encoder.Code(inputStream, outputStream, uncompressedSize, -1, null);
-                }
-
-                await outputStream.FlushAsync();
-            }
-        }
-        catch (Exception ex)
-        {
-            ErrorHandler.Handle(ErrorCategory.Compression,
-                "LZMA compression failed",
-                ex,
-                $"Output file: {outputPath}");
-            try
-            {
-                // Delete the output file if it exists and is potentially corrupted
-                if (File.Exists(outputPath))
-                    File.Delete(outputPath);
-            }
-            catch (Exception ex2)
-            {
-                LoggingConfiguration.Logger.Warning("Unable to delete output file {OutputPath}: {ErrorMessage}", outputPath, ex2.Message);
-            }
-            throw; // Re-throw to maintain error handling contract
-        }
-        finally
-        {
-            // Always clean up temporary file
-            SecureIOUtilities.SafeDeleteFile(tempTarFilePath);
-        }
-    }
-
-    /// <summary>
-    /// Compresses email threads using streaming download to minimize memory usage.
-    /// Uses a two-pass approach: first pass calculates size, second pass performs compression.
-    /// Messages are fetched on-demand during both passes to minimize memory usage.
-    /// </summary>
-    /// <param name="outputPath">The output file path for the compressed archive.</param>
-    /// <param name="threads">A dictionary mapping thread IDs to lists of IMessageSummary objects.</param>
-    /// <param name="messageFetcher">Delegate to fetch message content on-demand.</param>
-    /// <param name="maxMessageSizeMB">Maximum message size in MB for streaming threshold.</param>
-    /// <returns>A task representing the asynchronous compression operation.</returns>
-    public async Task CompressStreaming(string outputPath, Dictionary<ulong, List<IMessageSummary>> threads, MessageFetcher messageFetcher, int maxMessageSizeMB = 10)
-    {
-        var (tempFileStream, tempTarFilePath) = SecureIOUtilities.CreateSecureTempFile("lzma_streaming_temp", ".tar");
-
-        try
-        {
-            LoggingConfiguration.Logger.Information("LZMA streaming compression: Creating tar archive...");
-
-            // Pass 1: Create tar file using streaming (one message at a time)
-            using (tempFileStream)
-            {
-                using (var tarStream = new TarOutputStream(tempFileStream, Encoding.UTF8))
-                {
-                    await BaseCompressor.WriteThreadsToTarStreaming(outputPath, tarStream, threads, messageFetcher, maxMessageSizeMB);
-                }
-            }
-
-            LoggingConfiguration.Logger.Information("LZMA streaming compression: Compressing tar archive...");
-
-            // Pass 2: Compress the tar file with streaming I/O
-            var tempFileInfo = new FileInfo(tempTarFilePath);
-            long uncompressedSize = tempFileInfo.Length;
-
-            using (var outputStream = new FileStream(outputPath, FileMode.Create, FileAccess.Write, FileShare.None, bufferSize: 8192))
-            {
-                // Write LZMA properties
-                encoder.WriteCoderProperties(outputStream);
-
-                // Write uncompressed size (8 bytes)
-                for (int i = 0; i < 8; i++)
-                    outputStream.WriteByte((byte)(uncompressedSize >> (8 * i)));
-
-                // Compress the tar file with streaming
-                using (var inputStream = new FileStream(tempTarFilePath, FileMode.Open, FileAccess.Read, FileShare.Read, bufferSize: 8192))
-                {
-                    encoder.Code(inputStream, outputStream, uncompressedSize, -1, null);
-                }
-
-                await outputStream.FlushAsync();
-            }
-
-            LoggingConfiguration.Logger.Information("LZMA streaming compression: Complete!");
-        }
-        catch (Exception ex)
-        {
-            ErrorHandler.Handle(ErrorCategory.Compression,
-                "LZMA streaming compression failed",
-                ex,
-                $"Output file: {outputPath}");
-            try
-            {
-                // Delete the output file if it exists and is potentially corrupted
-                if (File.Exists(outputPath))
-                    File.Delete(outputPath);
-            }
-            catch (Exception ex2)
-            {
-                LoggingConfiguration.Logger.Warning("Unable to delete output file {OutputPath}: {ErrorMessage}", outputPath, ex2.Message);
-            }
-            throw; // Re-throw to maintain error handling contract
-        }
-        finally
-        {
-            // Always clean up temporary file
-            SecureIOUtilities.SafeDeleteFile(tempTarFilePath);
-        }
-    }
+            encoder.Code(input, output, input.Length, -1, null);
+            return Task.CompletedTask;
+        });
 }

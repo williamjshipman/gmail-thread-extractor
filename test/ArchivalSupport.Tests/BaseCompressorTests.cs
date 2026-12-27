@@ -328,80 +328,28 @@ public class BaseCompressorTests : IDisposable
     }
 
     [Fact]
-    public async Task WriteThreadsToTar_WithExceptionDuringWrite_ShouldThrowFromErrorHandler()
+    public async Task WriteThreadsToTar_FailedWrite_ReportsThreadAndMessage()
     {
-        // Arrange
-        var outputPath = CreateTempFilePath(".tar");
-        var goodMessageContent = System.Text.Encoding.UTF8.GetBytes("Good message");
-
-        var goodMessage = new MessageBlob(
-            "555",
-            goodMessageContent,
-            "Good Subject",
-            "sender@example.com",
-            "recipient@example.com",
-            DateTime.UtcNow);
-
-        // Message with stream function that throws during write
-        // ErrorCategory.Compression defaults to LogAndThrow, so this will terminate processing
-        var badMessage = new MessageBlob(
-            "666",
-            async stream =>
-            {
-                await Task.Delay(1);
-                throw new InvalidOperationException("Simulated write failure");
-            },
-            1024,
-            "Bad Subject",
-            "sender@example.com",
-            "recipient@example.com",
-            DateTime.UtcNow);
-
-        var anotherGoodMessage = new MessageBlob(
-            "777",
-            goodMessageContent,
-            "Another Good Subject",
-            "sender@example.com",
-            "recipient@example.com",
-            DateTime.UtcNow);
-
+        var failure = new IOException("Unable to write message");
         var threads = new Dictionary<ulong, List<MessageBlob>>
         {
-            { 333333333UL, new List<MessageBlob> { goodMessage, badMessage, anotherGoodMessage } }
+            [12345] =
+            [
+                new MessageBlob("555", [1], "Project meeting", "", "", DateTime.UtcNow),
+                new MessageBlob("666", _ => throw failure, 0, "Re: agenda", "", "", DateTime.UtcNow)
+            ]
         };
+        using var tar = new TarOutputStream(new MemoryStream(), System.Text.Encoding.UTF8);
 
-        // Act - Outer try-catch at line 42-91 catches the exception from inner try-catch
-        // and handles it with ErrorCategory.EmailProcessing (LogAndSkip strategy)
-        // So processing continues and no exception is thrown
-        using (var fileStream = File.Create(outputPath))
-        using (var tarStream = new TarOutputStream(fileStream, System.Text.Encoding.UTF8))
-        {
-            var act = async () => await BaseCompressor.WriteThreadsToTar(outputPath, tarStream, threads);
-            await act.Should().NotThrowAsync("Outer catch handles the exception with EmailProcessing category (LogAndSkip)");
-        }
+        var error = await Assert.ThrowsAsync<ApplicationException>(() =>
+            BaseCompressor.WriteThreadsToTar("mail.tar", tar, threads));
 
-        // Assert - All messages processed, bad one gets logged and skipped
-        File.Exists(outputPath).Should().BeTrue();
-
-        // Verify all messages were processed (bad one creates incomplete entry)
-        using var readStream = File.OpenRead(outputPath);
-        using var tarInputStream = new TarInputStream(readStream, System.Text.Encoding.UTF8);
-
-        var foundFiles = new List<string>();
-        TarEntry? entry;
-        while ((entry = tarInputStream.GetNextEntry()) != null)
-        {
-            if (!entry.IsDirectory)
-            {
-                foundFiles.Add(entry.Name);
-            }
-        }
-
-        foundFiles.Should().Contain(name => name.Contains("555"), "First message should be written");
-        // Bad message (666) entry created but write fails - outer catch handles it
-        // Note: Tar stream may become corrupted after failed write, so third message may not be written
-        foundFiles.Should().Contain(name => name.Contains("666"), "Bad message entry is created");
-        // Third message processing depends on tar stream state after exception
+        Assert.Same(failure, error.InnerException);
+        Assert.Contains("Project meeting", error.Message);
+        Assert.Contains("12345", error.Message);
+        Assert.Contains("UID 666", error.Message);
+        Assert.Contains("Re: agenda", error.Message);
+        Assert.Contains(failure.Message, error.Message);
     }
 
     [Fact]
@@ -443,44 +391,17 @@ public class BaseCompressorTests : IDisposable
     }
 
     [Fact]
-    public async Task WriteThreadsToTar_WithExceptionCreatingTarEntry_ShouldContinue()
+    public async Task WriteThreadsToTar_MissingPayload_FailsInsteadOfWritingAnEmptyEntry()
     {
-        // Arrange
-        var outputPath = CreateTempFilePath(".tar");
-        var messageContent = System.Text.Encoding.UTF8.GetBytes("Test message");
+        var message = new MessageBlob("999", [], "Missing body", "", "", DateTime.UtcNow) { Blob = null };
+        var threads = new Dictionary<ulong, List<MessageBlob>> { [555] = [message] };
+        using var tar = new TarOutputStream(new MemoryStream(), System.Text.Encoding.UTF8);
 
-        // Create messages where one might have issues with tar entry creation
-        var goodMessage1 = new MessageBlob(
-            "888",
-            messageContent,
-            "Good Subject 1",
-            "sender@example.com",
-            "recipient@example.com",
-            DateTime.UtcNow);
+        var error = await Assert.ThrowsAsync<ApplicationException>(() =>
+            BaseCompressor.WriteThreadsToTar("mail.tar", tar, threads));
 
-        var goodMessage2 = new MessageBlob(
-            "999",
-            messageContent,
-            "Good Subject 2",
-            "sender@example.com",
-            "recipient@example.com",
-            DateTime.UtcNow);
-
-        var threads = new Dictionary<ulong, List<MessageBlob>>
-        {
-            { 555555555UL, new List<MessageBlob> { goodMessage1, goodMessage2 } }
-        };
-
-        // Act
-        using (var fileStream = File.Create(outputPath))
-        using (var tarStream = new TarOutputStream(fileStream, System.Text.Encoding.UTF8))
-        {
-            var act = async () => await BaseCompressor.WriteThreadsToTar(outputPath, tarStream, threads);
-            await act.Should().NotThrowAsync();
-        }
-
-        // Assert
-        File.Exists(outputPath).Should().BeTrue();
+        Assert.Contains("UID 999", error.Message);
+        Assert.Contains("Missing body", error.Message);
     }
 
     #endregion
@@ -488,70 +409,40 @@ public class BaseCompressorTests : IDisposable
     #region Exception Handling Tests - WriteThreadsToTarStreaming
 
     [Fact]
-    public async Task WriteThreadsToTarStreaming_WithFetcherException_ShouldContinueProcessing()
+    public async Task WriteThreadsToTarStreaming_FailedFetch_StopsBeforeNextMessage()
     {
-        // Arrange
-        var outputPath = CreateTempFilePath(".tar");
-        var messageContent = System.Text.Encoding.UTF8.GetBytes("Test message");
-
-        var mockSummary1 = CreateMockMessageSummary(1, "Good Subject 1");
-        var mockSummary2 = CreateMockMessageSummary(2, "Bad Subject");
-        var mockSummary3 = CreateMockMessageSummary(3, "Good Subject 2");
-
         var threads = new Dictionary<ulong, List<IMessageSummary>>
         {
-            { 666666666UL, new List<IMessageSummary> { mockSummary1.Object, mockSummary2.Object, mockSummary3.Object } }
+            [666666666] =
+            [
+                CreateMockMessageSummary(1, "Budget: 2026").Object,
+                CreateMockMessageSummary(2, "Re: corrected forecast").Object,
+                CreateMockMessageSummary(3, "Later reply").Object
+            ]
         };
-
-        var fetchCount = 0;
-        MessageFetcher messageFetcher = async (summary) =>
+        var attempts = new List<uint>();
+        var failure = new IOException("Download interrupted");
+        Task<MessageBlob> Fetch(IMessageSummary summary)
         {
-            await Task.Delay(1);
-            fetchCount++;
-
-            // Second message throws exception
+            attempts.Add(summary.UniqueId.Id);
             if (summary.UniqueId.Id == 2)
-            {
-                throw new InvalidOperationException("Simulated fetcher failure");
-            }
+                throw failure;
 
-            return new MessageBlob(
-                summary.UniqueId.ToString(),
-                messageContent,
-                summary.Envelope?.Subject ?? "No Subject",
-                summary.Envelope?.From?.ToString() ?? "unknown@example.com",
-                "recipient@example.com",
-                DateTime.UtcNow);
-        };
-
-        // Act - should handle exception gracefully
-        using (var fileStream = File.Create(outputPath))
-        using (var tarStream = new TarOutputStream(fileStream, System.Text.Encoding.UTF8))
-        {
-            var act = async () => await BaseCompressor.WriteThreadsToTarStreaming(outputPath, tarStream, threads, messageFetcher);
-            await act.Should().NotThrowAsync("Fetcher exception should be handled");
+            return Task.FromResult(new MessageBlob("1", [1], "Budget: 2026", "", "", DateTime.UtcNow));
         }
 
-        // Assert
-        File.Exists(outputPath).Should().BeTrue();
-        fetchCount.Should().Be(3, "All three messages should have been attempted");
+        using var tar = new TarOutputStream(new MemoryStream(), System.Text.Encoding.UTF8);
+        var error = await Assert.ThrowsAsync<ApplicationException>(() =>
+            BaseCompressor.WriteThreadsToTarStreaming("mail.tar", tar, threads, Fetch));
 
-        // Verify good messages were written
-        using var readStream = File.OpenRead(outputPath);
-        using var tarInputStream = new TarInputStream(readStream, System.Text.Encoding.UTF8);
-
-        var foundFiles = new List<string>();
-        TarEntry? entry;
-        while ((entry = tarInputStream.GetNextEntry()) != null)
-        {
-            if (!entry.IsDirectory)
-            {
-                foundFiles.Add(entry.Name);
-            }
-        }
-
-        foundFiles.Should().Contain(name => name.Contains("1"), "First message should be written");
-        foundFiles.Should().Contain(name => name.Contains("3"), "Third message should be written despite middle failure");
+        Assert.Equal(new uint[] { 1, 2 }, attempts);
+        Assert.Same(failure, error.InnerException);
+        Assert.Contains("fetching", error.Message);
+        Assert.Contains("Budget: 2026", error.Message);
+        Assert.Contains("666666666", error.Message);
+        Assert.Contains("Re: corrected forecast", error.Message);
+        Assert.Contains("UID 2", error.Message);
+        Assert.Contains("Download interrupted", error.Message);
     }
 
     [Fact]
@@ -599,124 +490,38 @@ public class BaseCompressorTests : IDisposable
     }
 
     [Fact]
-    public async Task WriteThreadsToTarStreaming_WithNullBlobFromFetcher_ShouldHandleGracefully()
+    public async Task WriteThreadsToTarStreaming_MissingContent_ReportsUidEvenWithoutSubject()
     {
-        // Arrange
-        var outputPath = CreateTempFilePath(".tar");
+        var summary = CreateMockMessageSummary(10, "").Object;
+        var threads = new Dictionary<ulong, List<IMessageSummary>> { [888] = [summary] };
+        using var tar = new TarOutputStream(new MemoryStream(), System.Text.Encoding.UTF8);
 
-        var mockSummary = CreateMockMessageSummary(10, "Test Subject");
+        var error = await Assert.ThrowsAsync<ApplicationException>(() =>
+            BaseCompressor.WriteThreadsToTarStreaming("mail.tar", tar, threads,
+                _ => Task.FromResult<MessageBlob>(null!)));
 
-        var threads = new Dictionary<ulong, List<IMessageSummary>>
-        {
-            { 888888888UL, new List<IMessageSummary> { mockSummary.Object } }
-        };
-
-        MessageFetcher messageFetcher = async (summary) =>
-        {
-            await Task.Delay(1);
-            // Return message with null blob (non-streaming)
-            var blob = new MessageBlob(
-                summary.UniqueId.ToString(),
-                (byte[]?)null!,
-                summary.Envelope?.Subject ?? "No Subject",
-                summary.Envelope?.From?.ToString() ?? "unknown@example.com",
-                "recipient@example.com",
-                DateTime.UtcNow);
-            blob.Blob = null;
-            return blob;
-        };
-
-        // Act
-        using (var fileStream = File.Create(outputPath))
-        using (var tarStream = new TarOutputStream(fileStream, System.Text.Encoding.UTF8))
-        {
-            var act = async () => await BaseCompressor.WriteThreadsToTarStreaming(outputPath, tarStream, threads, messageFetcher);
-            await act.Should().NotThrowAsync("Null blob should be handled gracefully");
-        }
-
-        // Assert
-        File.Exists(outputPath).Should().BeTrue();
+        Assert.Contains("888", error.Message);
+        Assert.Contains("UID 10", error.Message);
+        Assert.Contains("no subject", error.Message);
+        Assert.Contains("no message", error.Message, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
-    public async Task WriteThreadsToTarStreaming_WithWriteException_ShouldThrowFromErrorHandler()
+    public async Task WriteThreadsToTarStreaming_FailedWrite_ReportsMessageAndOriginalCause()
     {
-        // Arrange
-        var outputPath = CreateTempFilePath(".tar");
-        var goodContent = System.Text.Encoding.UTF8.GetBytes("Good message");
+        var summary = CreateMockMessageSummary(12, "Final revision").Object;
+        var threads = new Dictionary<ulong, List<IMessageSummary>> { [900] = [summary] };
+        var failure = new IOException("Write interrupted");
+        var blob = new MessageBlob("12", _ => throw failure, 0, "Final revision", "", "", DateTime.UtcNow);
+        using var tar = new TarOutputStream(new MemoryStream(), System.Text.Encoding.UTF8);
 
-        var mockSummary1 = CreateMockMessageSummary(11, "Good Subject 1");
-        var mockSummary2 = CreateMockMessageSummary(12, "Bad Subject");
-        var mockSummary3 = CreateMockMessageSummary(13, "Good Subject 2");
+        var error = await Assert.ThrowsAsync<ApplicationException>(() =>
+            BaseCompressor.WriteThreadsToTarStreaming("mail.tar", tar, threads, _ => Task.FromResult(blob)));
 
-        var threads = new Dictionary<ulong, List<IMessageSummary>>
-        {
-            { 999999999UL, new List<IMessageSummary> { mockSummary1.Object, mockSummary2.Object, mockSummary3.Object } }
-        };
-
-        MessageFetcher messageFetcher = async (summary) =>
-        {
-            await Task.Delay(1);
-
-            // Second message has stream function that throws during write
-            // ErrorCategory.Compression defaults to LogAndThrow
-            if (summary.UniqueId.Id == 12)
-            {
-                return new MessageBlob(
-                    summary.UniqueId.ToString(),
-                    async stream =>
-                    {
-                        await Task.Delay(1);
-                        throw new IOException("Simulated write failure");
-                    },
-                    1024,
-                    summary.Envelope?.Subject ?? "No Subject",
-                    summary.Envelope?.From?.ToString() ?? "unknown@example.com",
-                    "recipient@example.com",
-                    DateTime.UtcNow);
-            }
-
-            return new MessageBlob(
-                summary.UniqueId.ToString(),
-                goodContent,
-                summary.Envelope?.Subject ?? "No Subject",
-                summary.Envelope?.From?.ToString() ?? "unknown@example.com",
-                "recipient@example.com",
-                DateTime.UtcNow);
-        };
-
-        // Act - Outer try-catch at line 134-186 catches the exception from inner try-catch
-        // and handles it with ErrorCategory.EmailProcessing (LogAndSkip strategy)
-        // So processing continues and no exception is thrown
-        using (var fileStream = File.Create(outputPath))
-        using (var tarStream = new TarOutputStream(fileStream, System.Text.Encoding.UTF8))
-        {
-            var act = async () => await BaseCompressor.WriteThreadsToTarStreaming(outputPath, tarStream, threads, messageFetcher);
-            await act.Should().NotThrowAsync("Outer catch handles the exception with EmailProcessing category (LogAndSkip)");
-        }
-
-        // Assert - All messages processed, bad one gets logged and skipped
-        File.Exists(outputPath).Should().BeTrue();
-
-        // Verify all messages were processed
-        using var readStream = File.OpenRead(outputPath);
-        using var tarInputStream = new TarInputStream(readStream, System.Text.Encoding.UTF8);
-
-        var foundFiles = new List<string>();
-        TarEntry? entry;
-        while ((entry = tarInputStream.GetNextEntry()) != null)
-        {
-            if (!entry.IsDirectory)
-            {
-                foundFiles.Add(entry.Name);
-            }
-        }
-
-        foundFiles.Should().Contain(name => name.Contains("11"), "First message should be written");
-        // Bad message (12) entry created but write fails - outer catch handles it
-        // Note: Tar stream may become corrupted after failed write, so third message may not be written
-        foundFiles.Should().Contain(name => name.Contains("12"), "Bad message entry is created");
-        // Third message processing depends on tar stream state after exception
+        Assert.Same(failure, error.InnerException);
+        Assert.Contains("writing", error.Message);
+        Assert.Contains("Final revision", error.Message);
+        Assert.Contains("UID 12", error.Message);
     }
 
     [Fact]

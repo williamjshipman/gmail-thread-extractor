@@ -5,190 +5,158 @@ using Shared;
 
 namespace ArchivalSupport;
 
-/// <summary>
-/// Provides base functionality for compressing and archiving email threads.
-/// </summary>
-public static class BaseCompressor
+/// <summary>Writes threads to TAR and publishes only a fully closed, compressed archive.</summary>
+public abstract class BaseCompressor : ICompressor
 {
-    /// <summary>
-    /// Writes the provided email threads to a tar archive stream, organizing messages by thread.
-    /// </summary>
-    /// <param name="outputPath">The output path for the archive file.</param>
-    /// <param name="tarStream">The tar output stream to write to.</param>
-    /// <param name="threads">A dictionary mapping thread IDs to lists of MessageBlob objects.</param>
-    public static async Task WriteThreadsToTar(
-        string outputPath,
-        TarOutputStream tarStream,
-        Dictionary<ulong, List<MessageBlob>> threads)
+    public Task Compress(string outputPath, Dictionary<ulong, List<MessageBlob>> threads) =>
+        WriteArchiveAsync(outputPath, tar => WriteThreadsToTar(outputPath, tar, threads));
+
+    public Task CompressStreaming(string outputPath, Dictionary<ulong, List<IMessageSummary>> threads,
+        MessageFetcher messageFetcher, int maxMessageSizeMB = 10) =>
+        WriteArchiveAsync(outputPath, tar =>
+            WriteThreadsToTarStreaming(outputPath, tar, threads, messageFetcher, maxMessageSizeMB));
+
+    protected abstract Task CompressAsync(Stream output, Func<Stream, Task> writeTar);
+
+    private async Task WriteArchiveAsync(string outputPath, Func<TarOutputStream, Task> writeThreads)
     {
-        foreach (var thread in threads)
+        // Keep the staging file on the destination filesystem. Never truncate an earlier backup.
+        var destination = Path.GetFullPath(outputPath);
+        var staging = Path.Combine(Path.GetDirectoryName(destination)!, $".gmail-thread-extractor-{Guid.NewGuid():N}.partial");
+        var output = new FileStream(staging, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+        try
         {
-            if (thread.Value.Count == 0)
+            using (output)
             {
-                LoggingConfiguration.Logger.Warning("Thread ID: {ThreadId} contained no messages. Skipping.", thread.Key);
-                continue;
+                SecureIOUtilities.SetSecureFilePermissions(staging);
+                await CompressAsync(output, stream => WriteTarAsync(stream, writeThreads));
             }
 
-            var folderSegment = SafeNameBuilder.BuildThreadDirectoryName(thread.Key, thread.Value[0].Subject);
-            var folderName = $"{folderSegment}/";
-            var folderEntry = TarEntry.CreateTarEntry(folderName);
-            tarStream.PutNextEntry(folderEntry);
-            tarStream.CloseEntry();
-
-            LoggingConfiguration.Logger.Information("Processing Thread ID: {ThreadId}", thread.Key);
-
-            foreach (var message in thread.Value)
-            {
-                try
-                {
-                    LoggingConfiguration.Logger.Debug("Processing message: {MessageInfo}", message.ToString());
-
-                    // Save the message to the tar file
-                    var outputEmlPath = $"{folderName}{message.FileName}";
-                    var tarEntry = TarEntry.CreateTarEntry(outputEmlPath);
-                    tarEntry.Size = message.Size;
-                    tarEntry.ModTime = message.Date.ToUniversalTime();
-                    tarStream.PutNextEntry(tarEntry);
-                    try
-                    {
-                        if (message.IsStreaming)
-                        {
-                            // Use streaming for large messages
-                            if (message.StreamFunc != null)
-                            {
-                                await message.StreamFunc(tarStream);
-                            }
-                        }
-                        else
-                        {
-                            // Use in-memory data for small messages
-                            if (message.Blob != null)
-                            {
-                                await tarStream.WriteAsync(message.Blob);
-                            }
-                        }
-                    }
-                    catch (Exception ex)
-                    {
-                        ErrorHandler.Handle(ErrorCategory.Compression,
-                            "Failed to write message to tar archive",
-                            ex,
-                            $"Message: {message.FileName}");
-                    }
-                    finally
-                    {
-                        tarStream.CloseEntry();
-                    }
-
-                    LoggingConfiguration.Logger.Debug("Saved message to: {OutputPath}", $"{outputPath}/{outputEmlPath}");
-                }
-                catch (Exception ex)
-                {
-                    ErrorHandler.Handle(ErrorCategory.EmailProcessing,
-                        "Error processing message for archival",
-                        ex,
-                        $"Message ID: {message.UniqueId}");
-                }
-            }
-
-            LoggingConfiguration.Logger.Information("Saved thread to: {ThreadPath}", $"{outputPath}/{folderName}");
+            File.Move(staging, destination, overwrite: true);
         }
-
-        await tarStream.FlushAsync();
+        catch (Exception ex)
+        {
+            SecureIOUtilities.SafeDeleteFile(staging);
+            if (ex is not ApplicationException)
+                LoggingConfiguration.Logger.Error(ex, "Failed to create archive {OutputPath}", destination);
+            throw;
+        }
     }
 
-    /// <summary>
-    /// Writes email threads to a tar archive stream using streaming download to minimize memory usage.
-    /// Messages are fetched on-demand during compression rather than pre-loaded.
-    /// </summary>
-    /// <param name="outputPath">The output path for the archive file.</param>
-    /// <param name="tarStream">The tar output stream to write to.</param>
-    /// <param name="threads">A dictionary mapping thread IDs to lists of IMessageSummary objects.</param>
-    /// <param name="messageFetcher">Delegate to fetch message content on-demand.</param>
-    /// <param name="maxMessageSizeMB">Maximum message size in MB for streaming threshold.</param>
-    public static async Task WriteThreadsToTarStreaming(
-        string outputPath,
-        TarOutputStream tarStream,
-        Dictionary<ulong, List<IMessageSummary>> threads,
-        MessageFetcher messageFetcher,
-        int maxMessageSizeMB = 10)
+    private static async Task WriteTarAsync(Stream stream, Func<TarOutputStream, Task> writeThreads)
     {
-        foreach (var thread in threads)
+        var tar = new TarOutputStream(stream, Encoding.UTF8) { IsStreamOwner = false };
+        try
         {
-            if (thread.Value.Count == 0)
+            await writeThreads(tar);
+        }
+        catch
+        {
+            // Dispose can try to close an unfinished entry. Preserve the original message failure.
+            try
             {
-                LoggingConfiguration.Logger.Warning("Thread ID: {ThreadId} contained no messages. Skipping.", thread.Key);
+                tar.Dispose();
+            }
+            catch (Exception closeError)
+            {
+                LoggingConfiguration.Logger.Warning(closeError, "Could not close the incomplete TAR stream");
+            }
+
+            throw;
+        }
+
+        tar.Dispose();
+    }
+
+    // LZMA and XZ compress a completed, seekable TAR. Keep the temporary file open until both passes finish.
+    protected static async Task WithTemporaryTarAsync(Func<Stream, Task> writeTar, Func<Stream, Task> compress)
+    {
+        var (temp, path) = SecureIOUtilities.CreateSecureTempFile("mail", ".tar");
+        try
+        {
+            using (temp)
+            {
+                await writeTar(temp);
+                temp.Position = 0;
+                await compress(temp);
+            }
+        }
+        finally
+        {
+            SecureIOUtilities.SafeDeleteFile(path);
+        }
+    }
+
+    public static Task WriteThreadsToTar(string outputPath, TarOutputStream tarStream,
+        Dictionary<ulong, List<MessageBlob>> threads) =>
+        WriteThreadsAsync(outputPath, tarStream, threads, m => m.Subject, m => m.UniqueId, Task.FromResult);
+
+    public static Task WriteThreadsToTarStreaming(string outputPath, TarOutputStream tarStream,
+        Dictionary<ulong, List<IMessageSummary>> threads, MessageFetcher messageFetcher, int maxMessageSizeMB = 10) =>
+        WriteThreadsAsync(outputPath, tarStream, threads, m => m.Envelope?.Subject,
+            m => m.UniqueId.ToString(), messageFetcher.Invoke);
+
+    private static async Task WriteThreadsAsync<T>(string outputPath, TarOutputStream tar,
+        Dictionary<ulong, List<T>> threads, Func<T, string?> subject, Func<T, string> uid,
+        Func<T, Task<MessageBlob>> fetch)
+    {
+        foreach (var (threadId, messages) in threads)
+        {
+            if (messages.Count == 0)
+            {
+                LoggingConfiguration.Logger.Warning("Thread ID: {ThreadId} contained no messages. Skipping.", threadId);
                 continue;
             }
 
-            var folderSegment = SafeNameBuilder.BuildThreadDirectoryName(thread.Key, thread.Value[0].Envelope?.Subject);
-            var folderName = $"{folderSegment}/";
-            var folderEntry = TarEntry.CreateTarEntry(folderName);
-            tarStream.PutNextEntry(folderEntry);
-            tarStream.CloseEntry();
+            var title = messages.Select(subject).FirstOrDefault(s => !string.IsNullOrWhiteSpace(s));
+            var folder = SafeNameBuilder.BuildThreadDirectoryName(threadId, title) + "/";
+            tar.PutNextEntry(TarEntry.CreateTarEntry(folder));
+            tar.CloseEntry();
 
-            LoggingConfiguration.Logger.Information("Processing Thread ID: {ThreadId}", thread.Key);
-
-            foreach (var messageSummary in thread.Value)
+            foreach (var message in messages)
             {
+                var operation = "fetching";
                 try
                 {
-                    LoggingConfiguration.Logger.Debug("Processing message {MessageId} (Subject: {Subject})", messageSummary.UniqueId, messageSummary.Envelope?.Subject ?? "No Subject");
-
-                    // Fetch message on-demand
-                    var messageBlob = await messageFetcher(messageSummary);
-
-                    // Save the message to the tar file
-                    var outputEmlPath = $"{folderName}{messageBlob.FileName}";
-                    var tarEntry = TarEntry.CreateTarEntry(outputEmlPath);
-                    tarEntry.Size = messageBlob.Size;
-                    tarEntry.ModTime = messageBlob.Date.ToUniversalTime();
-                    tarStream.PutNextEntry(tarEntry);
-                    try
-                    {
-                        if (messageBlob.IsStreaming)
-                        {
-                            // Use streaming for large messages
-                            if (messageBlob.StreamFunc != null)
-                            {
-                                await messageBlob.StreamFunc(tarStream);
-                            }
-                        }
-                        else
-                        {
-                            // Use in-memory data for small messages
-                            if (messageBlob.Blob != null)
-                            {
-                                await tarStream.WriteAsync(messageBlob.Blob);
-                            }
-                        }
-                    }
-                    catch (Exception ex)
-                    {
-                        ErrorHandler.Handle(ErrorCategory.Compression,
-                            "Failed to write message to tar archive",
-                            ex,
-                            $"Message: {messageBlob.FileName}");
-                    }
-                    finally
-                    {
-                        tarStream.CloseEntry();
-                    }
-
-                    LoggingConfiguration.Logger.Debug("Saved message to: {OutputPath}", $"{outputPath}/{outputEmlPath}");
+                    var blob = await fetch(message) ?? throw new InvalidDataException("No message was returned.");
+                    operation = "writing";
+                    await WriteMessageAsync(tar, folder, blob);
                 }
                 catch (Exception ex)
                 {
-                    ErrorHandler.Handle(ErrorCategory.EmailProcessing,
-                        "Error processing message for streaming archival",
-                        ex,
-                        $"Message ID: {messageSummary.UniqueId}");
+                    var detail = $"Failed while {operation} message \"{DisplaySubject(subject(message))}\" " +
+                        $"(UID {uid(message)}) in thread \"{DisplaySubject(title)}\" (ID {threadId}): {ex.Message}";
+                    ErrorHandler.Handle(ErrorCategory.EmailProcessing, detail, ex, outputPath, ErrorHandlingStrategy.LogAndThrow);
+                    throw;
                 }
             }
 
-            LoggingConfiguration.Logger.Information("Saved thread to: {ThreadPath}", $"{outputPath}/{folderName}");
+            LoggingConfiguration.Logger.Information("Wrote thread {ThreadId} to TAR", threadId);
         }
 
-        await tarStream.FlushAsync();
+        await tar.FlushAsync();
+    }
+
+    private static string DisplaySubject(string? subject) =>
+        string.IsNullOrWhiteSpace(subject) ? "(no subject)" : subject.Replace('\r', ' ').Replace('\n', ' ');
+
+    private static async Task WriteMessageAsync(TarOutputStream tar, string folder, MessageBlob message)
+    {
+        if (message.Size < 0)
+            throw new InvalidDataException("Cannot write a TAR entry without the message size.");
+
+        var entry = TarEntry.CreateTarEntry(folder + message.FileName);
+        entry.Size = message.Size;
+        entry.ModTime = message.Date.ToUniversalTime();
+        tar.PutNextEntry(entry);
+
+        if (message.StreamFunc != null)
+            await message.StreamFunc(tar);
+        else if (message.Blob != null)
+            await tar.WriteAsync(message.Blob);
+        else
+            throw new InvalidDataException("Message content is missing.");
+
+        tar.CloseEntry();
     }
 }

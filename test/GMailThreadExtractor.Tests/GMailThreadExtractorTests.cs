@@ -161,7 +161,7 @@ public class GMailThreadExtractorTests : IDisposable
     [InlineData(null, ".tar.lzma", "tar.lzma")]
     [InlineData("   ", ".tar.lzma", "tar.lzma")]
     public void EnsureExpectedExtension_WithEmptyPath_ShouldReturnExtensionOnly(
-        string inputPath, string expectedExtension, string expectedOutput)
+        string? inputPath, string expectedExtension, string expectedOutput)
     {
         // Act
         var result = InvokeEnsureExpectedExtension(inputPath, expectedExtension);
@@ -291,13 +291,13 @@ public class GMailThreadExtractorTests : IDisposable
     }
 
 
-    private string InvokeEnsureExpectedExtension(string outputPath, string expectedExtension)
+    private string InvokeEnsureExpectedExtension(string? outputPath, string expectedExtension)
     {
         var type = typeof(global::GMailThreadExtractor.GMailThreadExtractor);
         var method = type.GetMethod("EnsureExpectedExtension",
             BindingFlags.Static | BindingFlags.NonPublic);
 
-        return (string)method!.Invoke(null, new object[] { outputPath, expectedExtension })!;
+        return (string)method!.Invoke(null, new object?[] { outputPath, expectedExtension })!;
     }
 
     private string? InvokeRemoveSuffix(string value, string suffix)

@@ -1,11 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
-using System.Threading.Tasks;
-using MailKit;
 using MailKit.Search;
-using MimeKit;
-using Moq;
 using FluentAssertions;
 using ArchivalSupport;
 
@@ -27,8 +23,8 @@ public class ExtractThreadsAsyncLogicTests
         // When both searchQuery and label are null/empty, should use SearchQuery.All
 
         // Arrange
-        string searchQuery = null;
-        string label = null;
+        string? searchQuery = null;
+        string? label = null;
 
         // Act - Replicate the logic from lines 117-131
         var queries = new List<SearchQuery>();
@@ -58,7 +54,7 @@ public class ExtractThreadsAsyncLogicTests
 
         // Arrange
         string searchQuery = "from:sender@example.com";
-        string label = null;
+        string? label = null;
 
         // Act - Replicate the logic
         var queries = new List<SearchQuery>();
@@ -87,7 +83,7 @@ public class ExtractThreadsAsyncLogicTests
         // This tests lines 123-126: label handling
 
         // Arrange
-        string searchQuery = null;
+        string? searchQuery = null;
         string label = "Important";
 
         // Act - Replicate the logic
@@ -200,143 +196,6 @@ public class ExtractThreadsAsyncLogicTests
         // Assert
         queries.Should().HaveCount(1, "whitespace string passes IsNullOrEmpty check");
         query.Should().NotBe(SearchQuery.All, "query should be modified");
-    }
-
-    #endregion
-
-    #region Thread Grouping and Duplicate Detection Logic (Lines 151-181)
-
-    [Fact]
-    public void ThreadGrouping_WithNullGMailThreadId_ShouldSkipMessage()
-    {
-        // This tests line 154: if (message.GMailThreadId.HasValue)
-
-        // Arrange
-        var messages = new List<Mock<IMessageSummary>>();
-        var mockMessage1 = CreateMockMessageSummary(1, null); // No thread ID
-        var mockMessage2 = CreateMockMessageSummary(2, 123UL);
-        messages.Add(mockMessage1);
-        messages.Add(mockMessage2);
-
-        // Act - Replicate the logic from lines 152-181
-        var threads = new Dictionary<ulong, int>(); // Using int as placeholder
-        foreach (var message in messages.Select(m => m.Object))
-        {
-            if (message.GMailThreadId.HasValue)
-            {
-                ulong threadId = message.GMailThreadId.Value;
-                if (!threads.ContainsKey(threadId))
-                {
-                    threads[threadId] = 1; // Placeholder for actual thread list
-                }
-            }
-        }
-
-        // Assert
-        threads.Should().HaveCount(1, "only message with thread ID should be processed");
-        threads.Should().ContainKey(123UL, "valid thread ID should be added");
-    }
-
-    [Fact]
-    public void ThreadGrouping_WithDuplicateThreadId_ShouldSkip()
-    {
-        // This tests lines 157-160: duplicate thread detection
-
-        // Arrange
-        var messages = new List<Mock<IMessageSummary>>();
-        var mockMessage1 = CreateMockMessageSummary(1, 123UL);
-        var mockMessage2 = CreateMockMessageSummary(2, 123UL); // Same thread
-        var mockMessage3 = CreateMockMessageSummary(3, 456UL);
-        messages.Add(mockMessage1);
-        messages.Add(mockMessage2);
-        messages.Add(mockMessage3);
-
-        // Act - Replicate the duplicate check logic from lines 157-160
-        var threads = new Dictionary<ulong, List<uint>>();
-        foreach (var message in messages.Select(m => m.Object))
-        {
-            if (message.GMailThreadId.HasValue)
-            {
-                ulong threadId = message.GMailThreadId.Value;
-                if (threads.ContainsKey(threadId))
-                {
-                    continue; // Line 159: Skip if we already have this thread
-                }
-                threads[threadId] = new List<uint> { message.UniqueId.Id };
-            }
-        }
-
-        // Assert
-        threads.Should().HaveCount(2, "duplicate thread should be skipped");
-        threads.Keys.Should().Contain(123UL, "first occurrence of thread 123 should be added");
-        threads.Keys.Should().Contain(456UL, "thread 456 should be added");
-        threads[123UL].Should().HaveCount(1, "duplicate thread 123 should not add second message");
-    }
-
-    [Fact]
-    public void ThreadGrouping_WithMultipleUniqueThreads_ShouldAddAll()
-    {
-        // This tests lines 156-179: adding unique threads
-
-        // Arrange
-        var messages = new List<Mock<IMessageSummary>>();
-        for (uint i = 1; i <= 5; i++)
-        {
-            messages.Add(CreateMockMessageSummary(i, i * 100UL)); // Unique thread IDs
-        }
-
-        // Act - Replicate the logic
-        var threads = new Dictionary<ulong, List<uint>>();
-        foreach (var message in messages.Select(m => m.Object))
-        {
-            if (message.GMailThreadId.HasValue)
-            {
-                ulong threadId = message.GMailThreadId.Value;
-                if (threads.ContainsKey(threadId))
-                {
-                    continue;
-                }
-                threads[threadId] = new List<uint> { message.UniqueId.Id };
-            }
-        }
-
-        // Assert
-        threads.Should().HaveCount(5, "all unique threads should be added");
-        threads.Keys.Should().Contain(new[] { 100UL, 200UL, 300UL, 400UL, 500UL });
-    }
-
-    [Fact]
-    public void ThreadGrouping_WithMixedValidAndNullThreadIds_ShouldProcessOnlyValid()
-    {
-        // This tests combination of lines 154 and 157-160
-
-        // Arrange
-        var messages = new List<Mock<IMessageSummary>>();
-        messages.Add(CreateMockMessageSummary(1, 123UL));  // Valid
-        messages.Add(CreateMockMessageSummary(2, null));   // Null - skip
-        messages.Add(CreateMockMessageSummary(3, 123UL));  // Duplicate - skip
-        messages.Add(CreateMockMessageSummary(4, 456UL));  // Valid
-        messages.Add(CreateMockMessageSummary(5, null));   // Null - skip
-        messages.Add(CreateMockMessageSummary(6, 789UL));  // Valid
-
-        // Act
-        var threads = new Dictionary<ulong, List<uint>>();
-        foreach (var message in messages.Select(m => m.Object))
-        {
-            if (message.GMailThreadId.HasValue)
-            {
-                ulong threadId = message.GMailThreadId.Value;
-                if (threads.ContainsKey(threadId))
-                {
-                    continue;
-                }
-                threads[threadId] = new List<uint> { message.UniqueId.Id };
-            }
-        }
-
-        // Assert
-        threads.Should().HaveCount(3, "should have 3 unique valid threads");
-        threads.Keys.Should().Contain(new[] { 123UL, 456UL, 789UL });
     }
 
     #endregion
@@ -714,28 +573,6 @@ public class ExtractThreadsAsyncLogicTests
 
         // Assert
         compressor.Should().BeOfType(expectedType);
-    }
-
-    #endregion
-
-    #region Helper Methods
-
-    private Mock<IMessageSummary> CreateMockMessageSummary(uint uid, ulong? threadId)
-    {
-        var mock = new Mock<IMessageSummary>();
-        mock.Setup(m => m.UniqueId).Returns(new UniqueId(uid));
-        mock.Setup(m => m.GMailThreadId).Returns(threadId);
-        mock.Setup(m => m.Size).Returns(1024);
-
-        var envelope = new Envelope
-        {
-            Subject = $"Test Subject {uid}",
-            From = { MailboxAddress.Parse($"sender{uid}@example.com") },
-            Date = DateTimeOffset.UtcNow
-        };
-        mock.Setup(m => m.Envelope).Returns(envelope);
-
-        return mock;
     }
 
     #endregion

@@ -18,6 +18,7 @@ namespace GMailThreadExtractor
         private readonly string _imapServer;
         private readonly int _imapPort;
         private readonly TimeSpan _timeout;
+        internal Func<IImapClient> CreateClient { get; init; } = () => new ImapClient();
 
         public GMailThreadExtractor(string email, string password, string imapServer, int imapPort, TimeSpan? timeout = null)
         {
@@ -28,7 +29,7 @@ namespace GMailThreadExtractor
             _timeout = timeout ?? TimeSpan.FromMinutes(5); // Default 5 minute timeout
         }
 
-        private static string EnsureExpectedExtension(string outputPath, string expectedExtension)
+        private static string EnsureExpectedExtension(string? outputPath, string expectedExtension)
         {
             if (string.IsNullOrWhiteSpace(outputPath))
             {
@@ -82,10 +83,35 @@ namespace GMailThreadExtractor
             return null;
         }
 
+        private static List<IMessageSummary> RequireSummaries(IEnumerable<UniqueId> requested,
+            IList<IMessageSummary> returned, IMessageSummary? match = null)
+        {
+            // IMAP may include unsolicited updates. Check each requested UID, not just the count.
+            var byUid = returned.ToLookup(m => m.UniqueId);
+            var result = new List<IMessageSummary>();
+            foreach (var uid in requested)
+            {
+                var summary = byUid[uid].FirstOrDefault();
+                if (summary == null)
+                {
+                    var thread = match == null ? " (thread unknown)" :
+                        $" in thread \"{match.Envelope?.Subject ?? "(no subject)"}\" (ID {match.GMailThreadId})";
+                    ErrorHandler.Handle(ErrorCategory.EmailProcessing,
+                        $"Missing message summary for UID {uid}{thread}.",
+                        strategy: ErrorHandlingStrategy.LogAndThrow);
+                    throw new InvalidDataException("Missing message summary.");
+                }
+
+                result.Add(summary);
+            }
+
+            return result;
+        }
+
         public async Task ExtractThreadsAsync(string outputPath, string searchQuery, string label, string compression = "lzma", int? maxMessageSizeMB = null)
         {
             // Connect to the IMAP server and authenticate
-            using (var client = new ImapClient())
+            using (var client = CreateClient())
             {
                 // Configure timeout for all IMAP operations
                 client.Timeout = (int)_timeout.TotalMilliseconds;
@@ -105,7 +131,8 @@ namespace GMailThreadExtractor
                     baseDelay: TimeSpan.FromSeconds(1),
                     operationName: "IMAP authentication");
 
-                var allMail = client.GetFolder(SpecialFolder.All);
+                var allMail = client.GetFolder(SpecialFolder.All)
+                    ?? throw new InvalidOperationException("Gmail did not return the All Mail folder.");
 
                 // Open folder with retry logic
                 await RetryHelper.ExecuteWithRetryAsync(
@@ -149,35 +176,37 @@ namespace GMailThreadExtractor
                     operationName: "fetching message summaries");
 
                 var threads = new Dictionary<ulong, List<IMessageSummary>>();
-                foreach (var message in messages)
+                var matches = RequireSummaries(uids, messages);
+                foreach (var group in matches.GroupBy(m => m.GMailThreadId))
                 {
-                    if (message.GMailThreadId.HasValue)
+                    var match = group.First();
+                    if (group.Key is not ulong threadId)
                     {
-                        ulong threadId = message.GMailThreadId.Value;
-                        if (threads.ContainsKey(threadId))
-                        {
-                            continue; // Skip if we already have this thread.
-                        }
-                        // Search for thread messages with retry logic
-                        var threadUuids = await RetryHelper.ExecuteWithRetryAsync(
-                            async () => await allMail.SearchAsync(SearchQuery.All.And(SearchQuery.GMailThreadId(threadId))),
-                            maxAttempts: 3,
-                            baseDelay: TimeSpan.FromSeconds(1),
-                            operationName: $"searching thread {threadId}");
-
-                        // Fetch thread messages with retry logic
-                        var threadList = await RetryHelper.ExecuteWithRetryAsync(
-                            async () => await allMail.FetchAsync(threadUuids,
-                                MessageSummaryItems.BodyStructure |
-                                MessageSummaryItems.Envelope |
-                                MessageSummaryItems.UniqueId |
-                                MessageSummaryItems.GMailThreadId |
-                                MessageSummaryItems.Size),
-                            maxAttempts: 3,
-                            baseDelay: TimeSpan.FromSeconds(1),
-                            operationName: $"fetching thread {threadId} messages");
-                        threads[threadId] = threadList.ToList();
+                        ErrorHandler.Handle(ErrorCategory.EmailProcessing,
+                            $"Missing Gmail thread ID for message \"{match.Envelope?.Subject ?? "(no subject)"}\" (UID {match.UniqueId}).",
+                            strategy: ErrorHandlingStrategy.LogAndThrow);
+                        throw new InvalidDataException("Missing Gmail thread ID.");
                     }
+
+                    var threadUids = await RetryHelper.ExecuteWithRetryAsync(
+                        async () => await allMail.SearchAsync(SearchQuery.GMailThreadId(threadId)),
+                        maxAttempts: 3,
+                        baseDelay: TimeSpan.FromSeconds(1),
+                        operationName: $"searching thread {threadId}");
+
+                    // A message can disappear between the initial search and thread expansion.
+                    var expected = threadUids.Union(group.Select(m => m.UniqueId)).ToList();
+                    var threadList = await RetryHelper.ExecuteWithRetryAsync(
+                        async () => await allMail.FetchAsync(expected,
+                            MessageSummaryItems.BodyStructure |
+                            MessageSummaryItems.Envelope |
+                            MessageSummaryItems.UniqueId |
+                            MessageSummaryItems.GMailThreadId |
+                            MessageSummaryItems.Size),
+                        maxAttempts: 3,
+                        baseDelay: TimeSpan.FromSeconds(1),
+                        operationName: $"fetching thread {threadId} messages");
+                    threads[threadId] = RequireSummaries(expected, threadList, match);
                 }
 
                 LoggingConfiguration.Logger.Information("Found {ThreadCount} threads.", threads.Count);

@@ -3,7 +3,6 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Reflection;
-using System.Threading;
 using System.Threading.Tasks;
 using MailKit;
 using MailKit.Net.Imap;
@@ -15,19 +14,13 @@ using ArchivalSupport;
 
 namespace GMailThreadExtractor.Tests;
 
-/// <summary>
-/// Comprehensive unit tests for GMailThreadExtractor.ExtractThreadsAsync method.
-///
-/// Testing Strategy:
-/// Since ImapClient cannot be easily mocked (non-virtual methods, sealed implementation),
-/// we use a combination of:
-/// 1. Testing through the public API with integration-style tests using mock data
-/// 2. Testing individual code paths through carefully constructed scenarios
-/// 3. Verifying behavior through file system outputs and error handling
-///
-/// Note: Full IMAP integration tests are covered in IntegrationTests.cs
-/// These tests focus on code branch coverage and error handling paths.
-/// </summary>
+// CLI tests capture console output and exercise the process-wide logger.
+[CollectionDefinition("Extraction", DisableParallelization = true)]
+public class ExtractionCollection
+{
+}
+
+[Collection("Extraction")]
 public class ExtractThreadsAsyncTests : IDisposable
 {
     private readonly string _testDirectory;
@@ -38,6 +31,7 @@ public class ExtractThreadsAsyncTests : IDisposable
         _testDirectory = Path.Combine(Path.GetTempPath(), $"extract_tests_{Guid.NewGuid():N}");
         Directory.CreateDirectory(_testDirectory);
         _tempFiles = new List<string>();
+        SetUpMailbox();
     }
 
     public void Dispose()
@@ -144,51 +138,6 @@ public class ExtractThreadsAsyncTests : IDisposable
 
     #endregion
 
-    #region Parameter Validation Tests
-
-    [Fact]
-    public async Task ExtractThreadsAsync_WithEmptyOutputPath_ShouldHandleGracefully()
-    {
-        // Arrange
-        var extractor = CreateExtractor();
-        var outputPath = "";
-
-        // Act & Assert
-        // This will fail during file creation, which tests error handling
-        // The method itself doesn't validate the output path parameter upfront
-        var act = async () => await extractor.ExtractThreadsAsync(outputPath, "test search", "");
-
-        // The actual behavior depends on IMAP connection, which will fail first
-        // This test documents the expected behavior without a real connection
-        await act.Should().ThrowAsync<Exception>("Invalid output path should cause an error");
-    }
-
-    [Fact]
-    public async Task ExtractThreadsAsync_WithNullOutputPath_ShouldThrowArgumentException()
-    {
-        // Arrange
-        var extractor = CreateExtractor();
-
-        // Act & Assert
-        var act = async () => await extractor.ExtractThreadsAsync(null!, "test search", "");
-        await act.Should().ThrowAsync<Exception>("Null output path should throw");
-    }
-
-    [Fact]
-    public async Task ExtractThreadsAsync_WithBothSearchAndLabelEmpty_ShouldSearchAll()
-    {
-        // Arrange
-        var extractor = CreateExtractor();
-        var outputPath = CreateTempFilePath();
-
-        // Act & Assert
-        // With both empty, it should search all messages (SearchQuery.All)
-        // This will fail at connection stage, but tests the parameter handling logic
-        var act = async () => await extractor.ExtractThreadsAsync(outputPath, "", "", "lzma");
-        await act.Should().ThrowAsync<Exception>("Should attempt to connect even with empty criteria");
-    }
-
-    #endregion
 
     #region Max Message Size Tests
 
@@ -212,85 +161,206 @@ public class ExtractThreadsAsyncTests : IDisposable
 
     #endregion
 
-    #region File Output Tests
+    private readonly Mock<IImapClient> client = new();
+    private readonly Mock<IMailFolder> folder = new();
+
+    private void SetUpMailbox()
+    {
+        client.Setup(c => c.GetFolder(SpecialFolder.All)).Returns(folder.Object);
+        folder.Setup(f => f.SearchAsync(It.IsAny<SearchQuery>(), default))
+            .ReturnsAsync(Array.Empty<UniqueId>());
+        folder.Setup(f => f.FetchAsync(It.IsAny<IList<UniqueId>>(), It.IsAny<IFetchRequest>(), default))
+            .ReturnsAsync(Array.Empty<IMessageSummary>());
+    }
+
+    private static IMessageSummary Summary(uint id, string subject, ulong? threadId = 678)
+    {
+        var summary = new Mock<IMessageSummary>();
+        summary.SetupGet(m => m.UniqueId).Returns(new UniqueId(id));
+        summary.SetupGet(m => m.GMailThreadId).Returns(threadId);
+        summary.SetupGet(m => m.Envelope).Returns(new Envelope { Subject = subject });
+        summary.SetupGet(m => m.Size).Returns(100);
+        return summary.Object;
+    }
+
+    private void SetUpThread(IMessageSummary match, params IMessageSummary[] replies)
+    {
+        var ids = new[] { match.UniqueId, new UniqueId(28) };
+        folder.SetupSequence(f => f.SearchAsync(It.IsAny<SearchQuery>(), default))
+            .ReturnsAsync(new[] { match.UniqueId })
+            .ReturnsAsync(ids);
+        folder.SetupSequence(f => f.FetchAsync(It.IsAny<IList<UniqueId>>(), It.IsAny<IFetchRequest>(), default))
+            .ReturnsAsync(new[] { match })
+            .ReturnsAsync(replies);
+    }
 
     [Fact]
-    public async Task ExtractThreadsAsync_WhenSuccessful_ShouldCreateOutputFile()
+    public async Task MultipleMatchesInOneThread_ExpandOnceAndArchiveEveryRequestedMessage()
     {
-        // Arrange
-        var extractor = CreateExtractor();
-        var outputPath = CreateTempFilePath();
+        var initial = new[] { Summary(1, "Travel"), Summary(2, "Re: Travel"), Summary(3, "Other", 679) };
+        var reply = Summary(4, "Additional reply");
+        folder.SetupSequence(f => f.SearchAsync(It.IsAny<SearchQuery>(), default))
+            .ReturnsAsync(initial.Select(m => m.UniqueId).ToArray())
+            .ReturnsAsync(new[] { initial[0].UniqueId, initial[1].UniqueId, reply.UniqueId })
+            .ReturnsAsync(new[] { initial[2].UniqueId });
+        folder.SetupSequence(f => f.FetchAsync(It.IsAny<IList<UniqueId>>(), It.IsAny<IFetchRequest>(), default))
+            .ReturnsAsync(initial)
+            .ReturnsAsync(new[] { reply, initial[0], initial[1], Summary(99, "Unsolicited") })
+            .ReturnsAsync(new[] { initial[2] });
+        folder.Setup(f => f.GetMessageAsync(It.IsAny<UniqueId>(), default, null))
+            .ReturnsAsync(() => new MimeMessage { Subject = "Test", Body = new TextPart("plain") { Text = "Hello" } });
 
-        // Act
-        // This will fail at connection, but tests the flow
+        var output = CreateTempFilePath(".tar.gz");
+        await CreateExtractor().ExtractThreadsAsync(output, "travel", "Important", "gzip");
+
+        folder.Verify(f => f.SearchAsync(It.IsAny<SearchQuery>(), default), Times.Exactly(3));
+        folder.Verify(f => f.GetMessageAsync(It.IsAny<UniqueId>(), default, null), Times.Exactly(4));
+        folder.Verify(f => f.GetMessageAsync(new UniqueId(99), default, null), Times.Never);
+        using var file = File.OpenRead(output);
+        using var gzip = new System.IO.Compression.GZipStream(file, System.IO.Compression.CompressionMode.Decompress);
+        using var tar = new System.Formats.Tar.TarReader(gzip);
+        var messages = new List<string>();
+        while (tar.GetNextEntry() is { } entry)
+        {
+            if (entry.Name.EndsWith(".eml"))
+                messages.Add(entry.Name);
+        }
+        Assert.Equal(4, messages.Count);
+        Assert.Equal(3, messages.Count(name => name.StartsWith("678_Travel/")));
+        Assert.Single(messages, name => name.StartsWith("679_Other/"));
+    }
+
+    [Fact]
+    public async Task UnsolicitedUpdate_DoesNotReplaceMissingSearchResult()
+    {
+        folder.Setup(f => f.SearchAsync(It.IsAny<SearchQuery>(), default))
+            .ReturnsAsync(new[] { new UniqueId(27) });
+        folder.Setup(f => f.FetchAsync(It.IsAny<IList<UniqueId>>(), It.IsAny<IFetchRequest>(), default))
+            .ReturnsAsync(new[] { Summary(45, "Different message") });
+        var output = CreateTempFilePath(".tar.gz");
+
+        var error = await Assert.ThrowsAsync<ApplicationException>(() =>
+            CreateExtractor().ExtractThreadsAsync(output, "travel", "", "gzip"));
+
+        Assert.Contains("UID 27", error.Message);
+        Assert.False(File.Exists(output));
+    }
+
+    [Fact]
+    public async Task ExtractThreadsAsync_WithMissingSummary_ShouldAbortBeforeArchiving()
+    {
+        var match = Summary(27, "Travel plans");
+        SetUpThread(match, match);
+        var output = CreateTempFilePath(".tar.gz");
+
+        var error = await Assert.ThrowsAsync<ApplicationException>(() =>
+            CreateExtractor().ExtractThreadsAsync(output, "travel", "", "gzip"));
+
+        Assert.Contains("Travel plans", error.Message);
+        Assert.Contains("UID 28", error.Message);
+        Assert.Contains("summary", error.Message);
+        Assert.False(File.Exists(output));
+        folder.Verify(f => f.GetMessageAsync(It.IsAny<UniqueId>(), default, null), Times.Never);
+    }
+
+    [Fact]
+    public async Task ExtractThreadsAsync_MissingThreadId_ReportsAffectedMessage()
+    {
+        var match = Summary(27, "Travel plans", null);
+        SetUpThread(match);
+        var output = CreateTempFilePath(".tar.gz");
+
+        var error = await Assert.ThrowsAsync<ApplicationException>(() =>
+            CreateExtractor().ExtractThreadsAsync(output, "travel", "", "gzip"));
+
+        Assert.Contains("Travel plans", error.Message);
+        Assert.Contains("UID 27", error.Message);
+        Assert.Contains("thread ID", error.Message);
+        Assert.False(File.Exists(output));
+    }
+
+    [Fact]
+    public async Task FailedDownload_LogsErrorAndReturnsFailureToCommandLine()
+    {
+        var match = Summary(27, "Travel plans");
+        SetUpThread(match, match, Summary(28, "Re: ticket change"));
+        folder.Setup(f => f.GetMessageAsync(match.UniqueId, default, null))
+            .ReturnsAsync(new MimeMessage { Subject = "Travel plans", Body = new TextPart("plain") { Text = "Meeting" } });
+        folder.Setup(f => f.GetMessageAsync(new UniqueId(28), default, null))
+            .ThrowsAsync(new IOException("Message no longer available"));
+        var output = CreateTempFilePath(".tar.gz");
+        var config = CreateTempFilePath(".json");
+        await File.WriteAllTextAsync(config, "{}");
+        using var stdout = new StringWriter();
+        using var stderr = new StringWriter();
+        var previousOut = Console.Out;
+        var previousError = Console.Error;
         try
         {
-            await extractor.ExtractThreadsAsync(outputPath, "test", "");
+            Console.SetOut(stdout);
+            Console.SetError(stderr);
+            var exitCode = await Program.RunAsync(
+                ["--config", config, "--email", "test@example.com", "--password", "fake",
+                 "--search", "travel", "--output", output, "--compression", "gzip"],
+                () => client.Object);
+
+            Assert.NotEqual(0, exitCode);
         }
-        catch
+        finally
         {
-            // Expected to fail without real IMAP server
+            Console.SetOut(previousOut);
+            Console.SetError(previousError);
         }
 
-        // Assert
-        // File creation happens after successful IMAP operations
-        // This test documents the expected output behavior
-        // Actual file creation is verified in integration tests
+        Assert.False(File.Exists(output));
+        Assert.DoesNotContain("All done!", stdout.ToString());
+        Assert.Contains(stdout.ToString().Split('\n'), line => line.Contains("ERR") &&
+            line.Contains("Travel plans") && line.Contains("UID 28") && line.Contains("Re: ticket change"));
+        Assert.Contains("No new archive", stderr.ToString());
+        Assert.Contains("Message no longer available", stderr.ToString());
+        Assert.Contains("Travel plans", stderr.ToString());
+        Assert.Contains("UID 28", stderr.ToString());
     }
 
     [Fact]
-    public async Task ExtractThreadsAsync_WithInvalidDirectory_ShouldThrowIOException()
+    public async Task ExtractThreadsAsync_NoMatches_WritesAnEmptyArchive()
     {
-        // Arrange
-        var extractor = CreateExtractor();
-        var invalidPath = Path.Combine("Z:\\NonExistent\\Directory\\", "output.tar.lzma");
+        var output = CreateTempFilePath(".tar.gz");
+        await CreateExtractor().ExtractThreadsAsync(output, "travel", "", "gzip");
 
-        // Act & Assert
-        var act = async () => await extractor.ExtractThreadsAsync(invalidPath, "test", "");
-
-        // Should fail when trying to create file in non-existent directory
-        await act.Should().ThrowAsync<Exception>();
-    }
-
-    #endregion
-
-    #region Error Handling and Retry Logic Tests
-
-    [Fact]
-    public async Task ExtractThreadsAsync_WithConnectionFailure_ShouldAttemptRetry()
-    {
-        // Arrange
-        var extractor = CreateExtractor(
-            imapServer: "invalid.server.that.does.not.exist.example.com",
-            imapPort: 993);
-        var outputPath = CreateTempFilePath();
-
-        // Act & Assert
-        var act = async () => await extractor.ExtractThreadsAsync(outputPath, "test", "", "lzma");
-
-        // RetryHelper should attempt retries on connection failures
-        // The exception will be thrown after retries are exhausted
-        await act.Should().ThrowAsync<Exception>("Connection failures should be retried then throw");
+        Assert.True(File.Exists(output));
+        folder.Verify(f => f.OpenAsync(FolderAccess.ReadOnly, default), Times.Once);
+        folder.Verify(f => f.GetMessageAsync(It.IsAny<UniqueId>(), default, null), Times.Never);
     }
 
     [Fact]
-    public async Task ExtractThreadsAsync_WithTimeout_ShouldRespectTimeoutSetting()
+    public async Task ExtractThreadsAsync_WithInvalidDirectory_ShouldFail()
     {
-        // Arrange
-        var shortTimeout = TimeSpan.FromMilliseconds(100);
-        var extractor = CreateExtractor(
-            timeout: shortTimeout,
-            imapServer: "imap.gmail.com"); // Real server but will timeout
-        var outputPath = CreateTempFilePath();
-
-        // Act & Assert
-        var act = async () => await extractor.ExtractThreadsAsync(outputPath, "test", "");
-
-        // Should timeout quickly based on the configured timeout
-        await act.Should().ThrowAsync<Exception>("Short timeout should cause operation to fail quickly");
+        var invalidPath = Path.Combine(_testDirectory, "absent", "output.tar.gz");
+        await Assert.ThrowsAsync<DirectoryNotFoundException>(() =>
+            CreateExtractor().ExtractThreadsAsync(invalidPath, "test", "", "gzip"));
     }
 
-    #endregion
+    [Fact]
+    public async Task ExtractThreadsAsync_WithTransientConnectionFailure_Retries()
+    {
+        client.SetupSequence(c => c.ConnectAsync(It.IsAny<string>(), 993, MailKit.Security.SecureSocketOptions.SslOnConnect, default))
+            .ThrowsAsync(new TimeoutException())
+            .Returns(Task.CompletedTask);
+
+        await CreateExtractor().ExtractThreadsAsync(CreateTempFilePath(".tar.gz"), "test", "", "gzip");
+        client.Verify(c => c.ConnectAsync(It.IsAny<string>(), 993, MailKit.Security.SecureSocketOptions.SslOnConnect, default),
+            Times.Exactly(2));
+    }
+
+    [Fact]
+    public async Task ExtractThreadsAsync_WithTimeout_ConfiguresClient()
+    {
+        await CreateExtractor(timeout: TimeSpan.FromMilliseconds(100))
+            .ExtractThreadsAsync(CreateTempFilePath(".tar.gz"), "test", "", "gzip");
+
+        client.VerifySet(c => c.Timeout = 100);
+    }
 
     #region Search Query Construction Tests
 
@@ -373,85 +443,6 @@ public class ExtractThreadsAsyncTests : IDisposable
 
     #endregion
 
-    #region Thread Grouping Logic Tests
-
-    [Fact]
-    public void ThreadGrouping_WithMultipleThreadIds_ShouldGroupCorrectly()
-    {
-        // This test verifies the thread grouping logic
-        // Messages with the same GMailThreadId should be grouped together
-
-        // Arrange
-        var messages = new List<(ulong? threadId, uint uid)>
-        {
-            (123UL, 1),
-            (123UL, 2), // Same thread
-            (456UL, 3), // Different thread
-            (123UL, 4), // Back to first thread
-            (null, 5)   // No thread ID - should be skipped
-        };
-
-        // Act - Simulate the grouping logic
-        var grouped = messages
-            .Where(m => m.threadId.HasValue)
-            .GroupBy(m => m.threadId!.Value)
-            .ToDictionary(g => g.Key, g => g.ToList());
-
-        // Assert
-        grouped.Should().HaveCount(2, "should have 2 distinct threads");
-        grouped[123UL].Should().HaveCount(3, "thread 123 should have 3 messages");
-        grouped[456UL].Should().HaveCount(1, "thread 456 should have 1 message");
-        grouped.Keys.Should().NotContain(0, "messages without thread ID should be skipped");
-    }
-
-    [Fact]
-    public void ThreadGrouping_WithNullThreadIds_ShouldSkipMessages()
-    {
-        // This test verifies that messages without a GMailThreadId are skipped
-
-        // Arrange
-        var messages = new List<(ulong? threadId, uint uid)>
-        {
-            (null, 1),
-            (null, 2),
-            (123UL, 3)
-        };
-
-        // Act
-        var grouped = messages
-            .Where(m => m.threadId.HasValue)
-            .GroupBy(m => m.threadId!.Value)
-            .ToDictionary(g => g.Key, g => g.ToList());
-
-        // Assert
-        grouped.Should().HaveCount(1, "only 1 message has a valid thread ID");
-        grouped[123UL].Should().HaveCount(1);
-    }
-
-    [Fact]
-    public void ThreadGrouping_WithDuplicateThreadIds_ShouldSkipAlreadyProcessed()
-    {
-        // This test verifies the duplicate thread detection logic
-        // Threads that have already been processed should be skipped
-
-        // Arrange
-        var processedThreads = new HashSet<ulong> { 123UL, 456UL };
-        var newThreadIds = new List<ulong> { 123UL, 789UL, 456UL, 999UL };
-
-        // Act - Simulate the duplicate check logic
-        var threadsToProcess = newThreadIds
-            .Where(tid => !processedThreads.Contains(tid))
-            .ToList();
-
-        // Assert
-        threadsToProcess.Should().HaveCount(2, "2 new threads to process");
-        threadsToProcess.Should().Contain(789UL);
-        threadsToProcess.Should().Contain(999UL);
-        threadsToProcess.Should().NotContain(123UL, "already processed");
-        threadsToProcess.Should().NotContain(456UL, "already processed");
-    }
-
-    #endregion
 
     #region Compressor Selection Tests
 
@@ -487,71 +478,6 @@ public class ExtractThreadsAsyncTests : IDisposable
 
     #endregion
 
-    #region Integration-Style Tests (Document Expected Behavior)
-
-    [Fact]
-    public void ExtractThreadsAsync_EndToEndFlow_DocumentsExpectedBehavior()
-    {
-        // This test documents the expected flow of ExtractThreadsAsync
-        // without requiring a real IMAP connection
-
-        // Expected flow:
-        // 1. Connect to IMAP server (with timeout setting)
-        // 2. Authenticate with credentials
-        // 3. Open "All Mail" folder in read-only mode
-        // 4. Construct search query based on search/label parameters
-        // 5. Search for messages
-        // 6. Fetch message summaries with GMailThreadId
-        // 7. Group messages by thread ID
-        // 8. For each unique thread:
-        //    a. Search for all messages in that thread
-        //    b. Fetch full messages
-        //    c. Convert to MessageBlob using MessageWriter
-        // 9. Select compressor based on compression format
-        // 10. Compress threads to output file
-        // 11. Disconnect from server
-
-        // This test verifies we understand the flow even though we can't execute it
-        // without a real IMAP server
-
-        var expectedSteps = new[]
-        {
-            "Connect",
-            "Authenticate",
-            "GetFolder(All Mail)",
-            "Open(ReadOnly)",
-            "Search",
-            "Fetch(GMailThreadId)",
-            "Group by ThreadId",
-            "For each thread: Search + Fetch + Convert",
-            "Select Compressor",
-            "Compress",
-            "Disconnect"
-        };
-
-        expectedSteps.Should().HaveCount(11, "standard flow has 11 major steps");
-    }
-
-    [Fact]
-    public void ExtractThreadsAsync_ErrorPaths_DocumentsExpectedErrorHandling()
-    {
-        // This test documents the expected error handling paths
-
-        var errorScenarios = new Dictionary<string, string>
-        {
-            ["Connection failure"] = "RetryHelper retries with exponential backoff, then throws",
-            ["Authentication failure"] = "Throws immediately (non-retryable)",
-            ["Folder not found"] = "Throws exception",
-            ["Search failure"] = "Retried by RetryHelper if network error",
-            ["Message fetch failure"] = "Handled by ErrorHandler with EmailProcessing category (LogAndSkip)",
-            ["Compression failure"] = "Handled by ErrorHandler with Compression category (LogAndThrow)",
-            ["File write failure"] = "Throws IOException"
-        };
-
-        errorScenarios.Should().HaveCount(7, "7 main error scenarios");
-    }
-
-    #endregion
 
     #region Helper Methods
 
@@ -562,15 +488,10 @@ public class ExtractThreadsAsyncTests : IDisposable
         int imapPort = 993,
         TimeSpan? timeout = null)
     {
-        var type = typeof(global::GMailThreadExtractor.GMailThreadExtractor);
-        var constructor = type.GetConstructor(
-            BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic,
-            null,
-            new[] { typeof(string), typeof(string), typeof(string), typeof(int), typeof(TimeSpan?) },
-            null);
-
-        return (global::GMailThreadExtractor.GMailThreadExtractor)constructor!.Invoke(
-            new object?[] { email, password, imapServer, imapPort, timeout });
+        return new global::GMailThreadExtractor.GMailThreadExtractor(email, password, imapServer, imapPort, timeout)
+        {
+            CreateClient = () => client.Object
+        };
     }
 
     private string InvokeEnsureExpectedExtension(string outputPath, string expectedExtension)

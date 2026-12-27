@@ -1,6 +1,3 @@
-using System.Text;
-using ICSharpCode.SharpZipLib.Tar;
-using MailKit;
 using Joveler.Compression.XZ;
 using Shared;
 
@@ -9,7 +6,7 @@ namespace ArchivalSupport;
 /// <summary>
 /// Provides functionality to compress email threads into tar.xz archives using Joveler.Compression.XZ.
 /// </summary>
-public class TarXzCompressor : ICompressor
+public class TarXzCompressor : BaseCompressor
 {
     static TarXzCompressor()
     {
@@ -88,122 +85,11 @@ public class TarXzCompressor : ICompressor
         }
     }
 
-    /// <summary>
-    /// Compresses the provided email threads into a tar archive and then applies true XZ compression.
-    /// </summary>
-    /// <param name="outputPath">The output file path for the compressed archive.</param>
-    /// <param name="threads">A dictionary mapping thread IDs to lists of <see cref="MessageBlob"/> objects.</param>
-    public async Task Compress(string outputPath, Dictionary<ulong, List<MessageBlob>> threads)
-    {
-        var (tempFileStream, tempTarFilePath) = SecureIOUtilities.CreateSecureTempFile("xz_temp", ".tar");
-
-        try
+    protected override Task CompressAsync(Stream output, Func<Stream, Task> writeTar) =>
+        WithTemporaryTarAsync(writeTar, async input =>
         {
-            // Step 1: Create TAR archive using SharpZipLib
-            using (tempFileStream)
-            {
-                using var tarStream = new TarOutputStream(tempFileStream, Encoding.UTF8);
-                await BaseCompressor.WriteThreadsToTar(outputPath, tarStream, threads);
-            }
-
-            // Step 2: Compress TAR with true XZ format using Joveler.Compression.XZ
-            var xzCompressOptions = new XZCompressOptions
-            {
-                Level = LzmaCompLevel.Level9, // Good balance of compression and speed
-                ExtremeFlag = false
-            };
-
-            using var inputStream = new FileStream(tempTarFilePath, FileMode.Open, FileAccess.Read, FileShare.Read);
-            using var outputStream = new FileStream(outputPath, FileMode.Create, FileAccess.Write, FileShare.None);
-            using var xzStream = new XZStream(outputStream, xzCompressOptions);
-
-            await inputStream.CopyToAsync(xzStream);
-        }
-        catch (Exception ex)
-        {
-            ErrorHandler.Handle(ErrorCategory.Compression,
-                "XZ compression failed",
-                ex,
-                $"Output file: {outputPath}");
-            try
-            {
-                if (File.Exists(outputPath))
-                {
-                    File.Delete(outputPath);
-                }
-            }
-            catch (Exception cleanupEx)
-            {
-                LoggingConfiguration.Logger.Warning("Unable to delete output file {OutputPath}: {ErrorMessage}", outputPath, cleanupEx.Message);
-            }
-
-            throw;
-        }
-        finally
-        {
-            SecureIOUtilities.SafeDeleteFile(tempTarFilePath);
-        }
-    }
-
-    /// <summary>
-    /// Compresses email threads using streaming download to minimize memory usage.
-    /// </summary>
-    /// <param name="outputPath">The output file path for the compressed archive.</param>
-    /// <param name="threads">A dictionary mapping thread IDs to lists of <see cref="IMessageSummary"/> objects.</param>
-    /// <param name="messageFetcher">Delegate to fetch message content on-demand.</param>
-    /// <param name="maxMessageSizeMB">Maximum message size in MB for streaming threshold.</param>
-    public async Task CompressStreaming(string outputPath, Dictionary<ulong, List<IMessageSummary>> threads, MessageFetcher messageFetcher, int maxMessageSizeMB = 10)
-    {
-        var (tempFileStream, tempTarFilePath) = SecureIOUtilities.CreateSecureTempFile("xz_streaming_temp", ".tar");
-
-        try
-        {
-            // Step 1: Create TAR archive using SharpZipLib
-            using (tempFileStream)
-            {
-                using var tarStream = new TarOutputStream(tempFileStream, Encoding.UTF8);
-                await BaseCompressor.WriteThreadsToTarStreaming(outputPath, tarStream, threads, messageFetcher, maxMessageSizeMB);
-            }
-
-            // Step 2: Compress TAR with true XZ format using Joveler.Compression.XZ
-            // Wrap in explicit scope to ensure streams are disposed before finally block
-            {
-                var xzCompressOptions = new XZCompressOptions
-                {
-                    Level = LzmaCompLevel.Level9, // Good balance of compression and speed
-                    ExtremeFlag = false
-                };
-
-                using var inputStream = new FileStream(tempTarFilePath, FileMode.Open, FileAccess.Read, FileShare.Read);
-                using var outputStream = new FileStream(outputPath, FileMode.Create, FileAccess.Write, FileShare.None);
-                using var xzStream = new XZStream(outputStream, xzCompressOptions);
-
-                await inputStream.CopyToAsync(xzStream);
-            } // Streams disposed here, before finally block
-        }
-        catch (Exception ex)
-        {
-            ErrorHandler.Handle(ErrorCategory.Compression,
-                "XZ streaming compression failed",
-                ex,
-                $"Output file: {outputPath}");
-            try
-            {
-                if (File.Exists(outputPath))
-                {
-                    File.Delete(outputPath);
-                }
-            }
-            catch (Exception cleanupEx)
-            {
-                LoggingConfiguration.Logger.Warning("Unable to delete output file {OutputPath}: {ErrorMessage}", outputPath, cleanupEx.Message);
-            }
-
-            throw;
-        }
-        finally
-        {
-            SecureIOUtilities.SafeDeleteFile(tempTarFilePath);
-        }
-    }
+            var options = new XZCompressOptions { Level = LzmaCompLevel.Level9, ExtremeFlag = false };
+            using var xz = new XZStream(output, options);
+            await input.CopyToAsync(xz);
+        });
 }
